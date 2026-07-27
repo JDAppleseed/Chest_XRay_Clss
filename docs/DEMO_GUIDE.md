@@ -51,19 +51,22 @@ The CLI then conducts the workflow in order:
    synthetic-patient study plus immutable prediction.
 7. Displays synthetic patient context and all fourteen probabilities, frozen
    thresholds, and threshold flags as unconfirmed model output.
-8. Prompts the simulated clinician to accept, edit, or reject the findings and
+8. When CAM candidates exist, writes an ignored derived PNG with red boxes and
+   labels, keeps the original image unchanged, and opens both for comparison.
+   The overlay is marked as weakly supervised and unvalidated.
+9. Prompts the simulated clinician to accept, edit, or reject the findings and
    manually enter `not_assessed`, `mild`, `moderate`, or `severe`.
-9. Retrieves the persisted synthetic context, classifier record, and clinician
+10. Retrieves the persisted synthetic context, classifier record, and clinician
    review through exactly three allow-listed local tools, then sends only those
    bounded records to Ollama. The returned structured draft is validated locally
    before persistence.
-10. Displays the draft and a high-level record-derived decision trace.
-11. Opens a multi-turn clinician–LLM discussion. Ask about interpretations,
+11. Displays the draft and a high-level record-derived decision trace.
+12. Opens a multi-turn clinician–LLM discussion. Ask about interpretations,
     differential considerations, care pathways, tests, treatments, medications,
     monitoring, or escalation; enter `done` to continue.
-12. Asks the human to approve or edit the patient-friendly summary and
+13. Asks the human to approve or edit the patient-friendly summary and
     educational next steps.
-13. Generates and prints the final patient-friendly message only after explicit
+14. Generates and prints the final patient-friendly message only after explicit
     approval, followed by the complete record identifiers and workflow state.
 
 If Ollama returns structurally invalid output, the CLI displays an unvalidated

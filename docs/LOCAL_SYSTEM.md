@@ -86,6 +86,11 @@ model correctness. Before reporting localization performance, evaluate only
 against the NIH bounding-box subset using label-matched IoU and IoBB at
 predeclared thresholds. Do not tune on the final localization test subset.
 
+The guided demo retains the original X-ray and, when candidates exist, creates
+a separate ignored PNG containing red boxes, labels, probabilities, and an
+unvalidated-CAM warning. Derived overlays are stored under
+`artifacts/local_demo/overlays/` and are never written over source images.
+
 ## Required next gates
 
 1. Import and validate the NIH bounding-box annotations with an independent

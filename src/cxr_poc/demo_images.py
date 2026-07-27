@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import csv
 import hashlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from cxr_poc.database.repository import SYNTHETIC_ASSOCIATION_NOTICE
+from cxr_poc.model.localization import BoundingBoxCandidate
 
 REQUIRED_MANIFEST_COLUMNS = {
     "manifest_version",
@@ -232,3 +234,103 @@ def render_terminal_xray(
             )
     except (UnidentifiedImageError, OSError) as error:
         raise DemoImageCatalogError(f"Could not render terminal X-ray: {image_path}") from error
+
+
+def render_localization_overlay(
+    image_path: Path,
+    candidates: Sequence[BoundingBoxCandidate],
+    *,
+    output_path: Path,
+) -> Path:
+    """Write a derived RGB image with red, explicitly unvalidated CAM boxes."""
+
+    resolved_source = image_path.expanduser().resolve()
+    resolved_output = output_path.expanduser().resolve()
+    if resolved_source == resolved_output:
+        raise DemoImageCatalogError("The localization overlay cannot replace the source image.")
+    if not candidates:
+        raise DemoImageCatalogError(
+            "At least one localization candidate is required to render an overlay."
+        )
+
+    try:
+        with Image.open(resolved_source) as source:
+            source.load()
+            rendered = source.convert("RGB")
+    except (UnidentifiedImageError, OSError) as error:
+        raise DemoImageCatalogError(
+            f"Could not read the source image for localization overlay: {resolved_source}"
+        ) from error
+
+    width, height = rendered.size
+    for candidate in candidates:
+        if (candidate.image_width, candidate.image_height) != (width, height):
+            raise DemoImageCatalogError(
+                "Localization candidate dimensions do not match the source image."
+            )
+
+    draw = ImageDraw.Draw(rendered)
+    line_width = max(3, round(min(width, height) / 256))
+    label_padding = max(2, line_width)
+    font_size = max(14, round(min(width, height) / 48))
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", font_size)
+    except OSError:
+        font = ImageFont.load_default(size=font_size)
+    for candidate in candidates:
+        draw.rectangle(
+            (
+                candidate.x_min,
+                candidate.y_min,
+                candidate.x_max - 1,
+                candidate.y_max - 1,
+            ),
+            outline=(255, 0, 0),
+            width=line_width,
+        )
+        label = f"{candidate.label} {candidate.classification_probability:.2f} - CAM candidate"
+        text_box = draw.textbbox((0, 0), label, font=font)
+        label_width = text_box[2] - text_box[0] + 2 * label_padding
+        label_height = text_box[3] - text_box[1] + 2 * label_padding
+        label_x = min(candidate.x_min, max(0, width - label_width))
+        label_y = (
+            candidate.y_min - label_height if candidate.y_min >= label_height else candidate.y_min
+        )
+        draw.rectangle(
+            (
+                label_x,
+                label_y,
+                min(width - 1, label_x + label_width),
+                min(height - 1, label_y + label_height),
+            ),
+            fill=(255, 0, 0),
+        )
+        draw.text(
+            (label_x + label_padding, label_y + label_padding),
+            label,
+            fill=(255, 255, 255),
+            font=font,
+        )
+
+    warning = "UNVALIDATED WEAKLY SUPERVISED CAM CANDIDATES - NOT LESION DETECTIONS"
+    warning_box = draw.textbbox((0, 0), warning, font=font)
+    warning_height = warning_box[3] - warning_box[1] + 2 * label_padding
+    draw.rectangle(
+        (0, max(0, height - warning_height), width - 1, height - 1),
+        fill=(0, 0, 0),
+    )
+    draw.text(
+        (label_padding, max(0, height - warning_height) + label_padding),
+        warning,
+        fill=(255, 64, 64),
+        font=font,
+    )
+
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        rendered.save(resolved_output, format="PNG")
+    except OSError as error:
+        raise DemoImageCatalogError(
+            f"Could not write the localization overlay: {resolved_output}"
+        ) from error
+    return resolved_output

@@ -38,6 +38,7 @@ from cxr_poc.demo_images import (
     DemoImageAssignment,
     DemoImageCatalogError,
     assign_local_demo_image,
+    render_localization_overlay,
     render_terminal_xray,
 )
 from cxr_poc.llm.agent import AgentError
@@ -487,6 +488,39 @@ def _print_snapshot_for_human(snapshot: StudyWorkflowSnapshot) -> None:
     )
 
 
+def _present_localization_overlay(
+    *,
+    image_path: Path,
+    snapshot: StudyWorkflowSnapshot,
+    output_dir: Path,
+    launch_viewer: bool,
+) -> Path | None:
+    """Create and present a derived overlay while retaining the original image."""
+
+    candidates = snapshot.prediction.localization_candidates
+    if not candidates:
+        print(
+            "\nNo threshold-positive CAM localization candidates were available; "
+            "the original X-ray remains the only image."
+        )
+        return None
+
+    overlay_path = render_localization_overlay(
+        image_path,
+        candidates,
+        output_path=output_dir / f"{snapshot.study_id}_cam_candidates.png",
+    )
+    print("\nOriginal + localization visualization")
+    print(f"  Original (unaltered): {image_path}")
+    print(f"  Derived red-box overlay: {overlay_path}")
+    print(
+        "  Overlay warning: weakly supervised CAM candidates are unvalidated "
+        "and are not lesion detections."
+    )
+    _present_image(overlay_path, launch_viewer=launch_viewer)
+    return overlay_path
+
+
 def _prompt_review(snapshot: StudyWorkflowSnapshot) -> tuple[str, tuple[str, ...], str, str]:
     decision = _prompt_choice("Simulated clinician decision", ("accept", "edit", "reject"))
     if decision == "accept":
@@ -668,6 +702,12 @@ def _run_guided_demo(
     )
     snapshot = service.get_study_workflow(study_id)
     _print_snapshot_for_human(snapshot)
+    _present_localization_overlay(
+        image_path=image_path,
+        snapshot=snapshot,
+        output_dir=settings.database_path.parent / "overlays",
+        launch_viewer=not arguments.no_open_image,
+    )
 
     decision, reviewed_findings, severity, notes = _prompt_review(snapshot)
     review_id = service.record_review(

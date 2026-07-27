@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -8,11 +9,16 @@ from pydantic import ValidationError
 
 from cxr_poc.llm.providers import (
     DeterministicMockProvider,
+    OllamaClinicalNarrative,
+    OllamaPatientMessageNarrative,
     OllamaProvider,
+    _ollama_generation_schema,
     format_case_context,
 )
 from cxr_poc.llm.schemas import (
+    ApprovedSummaryContext,
     CaseContext,
+    ClinicalDraft,
     ClinicianReviewContext,
     ModelFindingContext,
     ModelPredictionContext,
@@ -74,6 +80,13 @@ def test_ollama_provider_uses_loopback_structured_output() -> None:
         predictions=predictions,
         review=review,
     )
+    narrative = OllamaClinicalNarrative(
+        uncertainty_notes=expected.uncertainty_notes,
+        clinician_considerations=expected.clinician_considerations,
+        general_educational_options=expected.general_educational_options,
+        patient_friendly_explanation=expected.patient_friendly_explanation,
+        limitations=expected.limitations,
+    )
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def transport(
@@ -84,7 +97,7 @@ def test_ollama_provider_uses_loopback_structured_output() -> None:
         calls.append((method, path, payload))
         if path == "/api/tags":
             return {"models": [{"name": "local-cxr:latest"}]}
-        return {"message": {"role": "assistant", "content": expected.model_dump_json()}}
+        return {"message": {"role": "assistant", "content": narrative.model_dump_json()}}
 
     settings = LLMSettings(
         provider="ollama",
@@ -106,9 +119,98 @@ def test_ollama_provider_uses_loopback_structured_output() -> None:
     structured_payload = calls[-1][2]
     assert structured_payload is not None
     assert structured_payload["stream"] is False
-    assert structured_payload["format"] == expected.model_json_schema()
+    assert structured_payload["format"] == _ollama_generation_schema(OllamaClinicalNarrative)
     assert structured_payload["options"]["temperature"] == 0
+    assert structured_payload["options"]["num_predict"] == 2048
     assert format_case_context(case) == generated.relevant_synthetic_patient_context
+
+
+def test_ollama_generation_schema_defers_large_limits_to_pydantic() -> None:
+    full_schema = ClinicalDraft.model_json_schema()
+    generation_schema = _ollama_generation_schema(ClinicalDraft)
+
+    assert "maxLength" in json.dumps(full_schema)
+    assert "maxLength" not in json.dumps(generation_schema)
+    assert generation_schema["required"] == full_schema["required"]
+    assert generation_schema["additionalProperties"] is False
+
+
+def test_ollama_repairs_one_invalid_structured_response() -> None:
+    case, predictions, review = _records()
+    valid = OllamaClinicalNarrative(
+        uncertainty_notes=("Unconfirmed output.",),
+        clinician_considerations=("Correlate with the synthetic context.",),
+        general_educational_options=("Discuss educational follow-up.",),
+        patient_friendly_explanation="This is an unconfirmed synthetic result.",
+        limitations=("Synthetic demonstration only.",),
+    )
+    payloads: list[dict[str, Any]] = []
+
+    def transport(
+        _method: str,
+        _path: str,
+        payload: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        assert payload is not None
+        payloads.append(payload)
+        if len(payloads) == 1:
+            return {
+                "message": {
+                    "content": valid.model_copy(
+                        update={"general_educational_options": ("",)}
+                    ).model_dump_json()
+                }
+            }
+        return {"message": {"content": valid.model_dump_json()}}
+
+    provider = OllamaProvider(
+        LLMSettings(provider="ollama", ollama_model="local-cxr:latest"),
+        transport=transport,
+    )
+
+    generated = provider.generate_clinical_draft(
+        case=case,
+        predictions=predictions,
+        review=review,
+    )
+
+    assert generated.study_id == STUDY_ID
+    assert generated.general_educational_options == ("Discuss educational follow-up.",)
+    assert len(payloads) == 2
+    assert payloads[1]["messages"][-2]["role"] == "assistant"
+    assert "Repair the JSON" in payloads[1]["messages"][-1]["content"]
+
+
+def test_ollama_patient_message_preserves_approved_content_in_code() -> None:
+    approved = ApprovedSummaryContext(
+        study_id=STUDY_ID,
+        approval_id="55555555-5555-4555-8555-555555555555",
+        approved_summary="Exact approved summary.",
+        approved_next_steps=("Exact approved step.",),
+    )
+    narrative = OllamaPatientMessageNarrative(
+        questions_for_clinician=("What should I ask about this educational summary?",)
+    )
+
+    def transport(
+        _method: str,
+        _path: str,
+        _payload: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        return {"message": {"content": narrative.model_dump_json()}}
+
+    provider = OllamaProvider(
+        LLMSettings(provider="ollama", ollama_model="local-cxr:latest"),
+        transport=transport,
+    )
+    message = provider.generate_patient_message(approved)
+
+    assert message.study_id == approved.study_id
+    assert message.approval_id == approved.approval_id
+    assert message.summary == approved.approved_summary
+    assert message.approved_next_steps == approved.approved_next_steps
+    assert message.questions_for_clinician == narrative.questions_for_clinician
+    assert "Not for clinical use" in message.safety_disclaimer
 
 
 def test_ollama_configuration_rejects_non_loopback_endpoints() -> None:

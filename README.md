@@ -22,6 +22,7 @@ synthetic patient information belongs in the demo.
 - Structured LLM drafting from a small, allow-listed set of records
 - A hard approval gate before patient-friendly text can be generated
 - Coarse class-activation bounding-box candidates for threshold-positive labels
+- Paired original and derived red-box overlay images for visual review
 - Expanded per-label, micro, sample-level, ranking, and calibration metrics
 
 Model scores are unconfirmed outputs, not diagnoses. Severity is never inferred

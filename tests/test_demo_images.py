@@ -3,12 +3,16 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from cxr_poc.demo_images import (
+    DemoImageCatalogError,
     assign_local_demo_image,
+    render_localization_overlay,
     render_terminal_xray,
 )
+from cxr_poc.model.localization import BoundingBoxCandidate
 
 
 def _write_manifest(path: Path, rows: tuple[dict[str, str], ...]) -> None:
@@ -116,6 +120,73 @@ def test_terminal_renderer_shows_pixels_with_color_and_plain_text_fallback(
     assert color
     assert "\x1b[38;2;" in color[0]
     assert "▀" in color[0]
+
+
+def test_localization_overlay_preserves_source_and_draws_red_candidate(
+    tmp_path: Path,
+) -> None:
+    image_path = tmp_path / "source.png"
+    output_path = tmp_path / "derived" / "overlay.png"
+    Image.new("L", (128, 96), color=80).save(image_path)
+    source_bytes = image_path.read_bytes()
+    candidate = BoundingBoxCandidate(
+        label_index=2,
+        label="Effusion",
+        classification_probability=0.82,
+        classification_threshold=0.3,
+        x_min=20,
+        y_min=18,
+        x_max=100,
+        y_max=78,
+        image_width=128,
+        image_height=96,
+        heatmap_threshold=0.6,
+        feature_map_width=7,
+        feature_map_height=7,
+    )
+
+    rendered_path = render_localization_overlay(
+        image_path,
+        (candidate,),
+        output_path=output_path,
+    )
+
+    assert rendered_path == output_path.resolve()
+    assert image_path.read_bytes() == source_bytes
+    with Image.open(rendered_path) as overlay:
+        assert overlay.mode == "RGB"
+        assert overlay.getpixel((20, 18)) == (255, 0, 0)
+
+
+def test_localization_overlay_rejects_source_replacement_and_dimension_mismatch(
+    tmp_path: Path,
+) -> None:
+    image_path = tmp_path / "source.png"
+    Image.new("L", (64, 64), color=80).save(image_path)
+    candidate = BoundingBoxCandidate(
+        label_index=4,
+        label="Mass",
+        classification_probability=0.7,
+        classification_threshold=0.3,
+        x_min=2,
+        y_min=2,
+        x_max=30,
+        y_max=30,
+        image_width=32,
+        image_height=32,
+        heatmap_threshold=0.6,
+        feature_map_width=7,
+        feature_map_height=7,
+    )
+
+    with pytest.raises(DemoImageCatalogError, match="cannot replace"):
+        render_localization_overlay(image_path, (candidate,), output_path=image_path)
+    with pytest.raises(DemoImageCatalogError, match="dimensions"):
+        render_localization_overlay(
+            image_path,
+            (candidate,),
+            output_path=tmp_path / "overlay.png",
+        )
 
 
 def test_subject_assignment_honors_configured_train_image_override(

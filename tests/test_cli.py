@@ -25,6 +25,7 @@ from cxr_poc.llm.providers import (
 )
 from cxr_poc.llm.schemas import WorkflowState
 from cxr_poc.model.inference import FindingPrediction, InferenceResult
+from cxr_poc.model.localization import BoundingBoxCandidate
 from cxr_poc.workflow.demo import DemoService
 from scripts.cxr_cli import main
 
@@ -83,6 +84,23 @@ def _result(image_path: Path, model_version: str = "cli-test-v1") -> InferenceRe
                 predicted_positive=index < 2,
             )
             for index, label in enumerate(LABELS)
+        ),
+        localization_candidates=(
+            BoundingBoxCandidate(
+                label_index=0,
+                label="Atelectasis",
+                classification_probability=0.7,
+                classification_threshold=0.5,
+                x_min=8,
+                y_min=8,
+                x_max=56,
+                y_max=56,
+                image_width=64,
+                image_height=64,
+                heatmap_threshold=0.6,
+                feature_map_width=7,
+                feature_map_height=7,
+            ),
         ),
     )
 
@@ -474,12 +492,17 @@ def test_guided_demo_presents_image_and_completes_human_approved_message(
     )
 
     output = capsys.readouterr().out
-    assert presented == [image_path.resolve()]
+    assert len(presented) == 2
+    assert presented[0] == image_path.resolve()
+    assert presented[1].name.endswith("_cam_candidates.png")
+    assert presented[1].is_file()
     assert "SUBJECT + X-RAY CONTEXT" in output
     assert "TERMINAL X-RAY PREVIEW" in output
     assert "Reference labels  : withheld from the interactive workflow" in output
     assert "NIH ChestX-ray14 guided test catalog" in output
     assert "Classifier output — unconfirmed model scores, not diagnoses" in output
+    assert "Derived red-box overlay" in output
+    assert "not lesion detections" in output
     assert "persisted synthetic patient context, immutable classifier record" in output
     assert "Structured LLM clinician decision-support draft" in output
     assert "LLM decision trace (high-level; not hidden chain-of-thought)" in output
