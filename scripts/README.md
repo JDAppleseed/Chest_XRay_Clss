@@ -34,8 +34,11 @@ Available entry points:
   validation thresholds and writes the complete inference bundle.
 - `python scripts/run_local_demo.py --config configs/local_demo.yaml --image ...
   --view-position PA|AP` verifies the complete model bundle, runs one-image local
-  inference, seeds deterministic synthetic patients, and persists the study plus
-  immutable 14-label prediction in SQLite.
+  inference with coarse CAM localization candidates, seeds deterministic
+  synthetic patients, and persists the study plus immutable 14-label prediction
+  in SQLite.
+- `python scripts/benchmark_local_inference.py --image ... --device mps` reports
+  privacy-safe end-to-end latency, throughput, backend, and runtime metadata.
 - `python scripts/record_clinician_review.py --config configs/local_demo.yaml
   --prediction-id ... --decision accept|edit|reject --severity ...` appends a
   simulated-clinician review. Findings are repeated with `--finding`; severity is
@@ -51,7 +54,7 @@ Launch the guided demo from the repository root:
 python scripts/cxr_cli.py demo
 ```
 
-The CLI defaults to real OpenRouter. Every operational invocation requests the
-API key through a hidden `getpass` prompt, validates it without a billable model
-call, and retains it only for that process. `LLM_PROVIDER=mock` is explicit
-offline/test mode.
+The CLI defaults to local Ollama on the loopback interface. Select an installed
+model with `OLLAMA_MODEL`; no API key or external request is required.
+`LLM_PROVIDER=mock` is deterministic offline/test mode, and
+`LLM_PROVIDER=openrouter` enables the optional hidden-key remote adapter.

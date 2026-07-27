@@ -133,6 +133,10 @@ class ModelPrediction(Base):
         back_populates="prediction",
         order_by="PredictionFinding.label_index",
     )
+    localizations: Mapped[list[PredictionLocalization]] = relationship(
+        back_populates="prediction",
+        order_by="PredictionLocalization.label_index",
+    )
     reviews: Mapped[list[ClinicianReview]] = relationship(
         back_populates="prediction",
         order_by="ClinicianReview.created_at_utc",
@@ -163,6 +167,48 @@ class PredictionFinding(Base):
     predicted_positive: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
     prediction: Mapped[ModelPrediction] = relationship(back_populates="findings")
+
+
+class PredictionLocalization(Base):
+    """Immutable coarse localization candidate derived from classifier features."""
+
+    __tablename__ = "prediction_localizations"
+    __table_args__ = (
+        CheckConstraint("classification_probability BETWEEN 0 AND 1"),
+        CheckConstraint("classification_threshold BETWEEN 0 AND 1"),
+        CheckConstraint("heatmap_threshold > 0 AND heatmap_threshold < 1"),
+        CheckConstraint("x_min >= 0 AND x_min < x_max"),
+        CheckConstraint("y_min >= 0 AND y_min < y_max"),
+        CheckConstraint("x_max <= image_width AND y_max <= image_height"),
+        CheckConstraint("method = 'weakly_supervised_cam'"),
+        CheckConstraint("validation_status = 'unvalidated_candidate'"),
+        UniqueConstraint("prediction_id", "label", name="uq_localization_prediction_label"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    prediction_id: Mapped[str] = mapped_column(
+        ForeignKey("model_predictions.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    label_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    classification_probability: Mapped[float] = mapped_column(Float, nullable=False)
+    classification_threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    x_min: Mapped[int] = mapped_column(Integer, nullable=False)
+    y_min: Mapped[int] = mapped_column(Integer, nullable=False)
+    x_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    y_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_width: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_height: Mapped[int] = mapped_column(Integer, nullable=False)
+    heatmap_threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    feature_map_width: Mapped[int] = mapped_column(Integer, nullable=False)
+    feature_map_height: Mapped[int] = mapped_column(Integer, nullable=False)
+    method: Mapped[str] = mapped_column(String(64), nullable=False)
+    validation_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    coordinate_space: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    prediction: Mapped[ModelPrediction] = relationship(back_populates="localizations")
 
 
 class ClinicianReview(Base):
@@ -402,6 +448,7 @@ for _immutable_model in (
     ImagingStudy,
     ModelPrediction,
     PredictionFinding,
+    PredictionLocalization,
     ClinicianReview,
     ClinicalDraftRecord,
     ToolExecutionLog,

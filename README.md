@@ -21,6 +21,8 @@ synthetic patient information belongs in the demo.
 - Append-only simulated clinician review with manually entered severity
 - Structured LLM drafting from a small, allow-listed set of records
 - A hard approval gate before patient-friendly text can be generated
+- Coarse class-activation bounding-box candidates for threshold-positive labels
+- Expanded per-label, micro, sample-level, ranking, and calibration metrics
 
 Model scores are unconfirmed outputs, not diagnoses. Severity is never inferred
 from model confidence.
@@ -46,23 +48,35 @@ python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
 ```
 
-Run the fully local, deterministic demo after placing the required model and data
-artifacts:
+If a successful editable install cannot import `cxr_poc` on macOS, clear the
+inherited hidden flag once:
+
+```bash
+chflags -R nohidden .venv
+```
+
+Run the local demo with an installed Ollama model after placing the required
+classifier and data artifacts:
+
+```bash
+OLLAMA_MODEL='<name-from-ollama-list>' \
+  python scripts/cxr_cli.py demo --no-open-image
+```
+
+Ollama is the default LLM provider. Its endpoint is restricted to the local
+loopback interface, it requires no API key, and structured responses are validated
+locally. Use deterministic offline mode for tests:
 
 ```bash
 LLM_PROVIDER=mock python scripts/cxr_cli.py demo --no-open-image
 ```
 
-To use the optional OpenRouter integration, omit `LLM_PROVIDER=mock`. The CLI
-requests the API key through a hidden prompt and keeps it only in process memory:
+OpenRouter remains optional. Set `LLM_PROVIDER=openrouter`; the CLI then requests
+the API key through a hidden prompt and keeps it only in process memory.
 
-```bash
-python scripts/cxr_cli.py llm-status
-python scripts/cxr_cli.py demo --no-open-image
-```
-
-Do not put credentials in commands, `.env` files, source files, logs, issues, or
-commits.
+On Apple Silicon, `device: auto` selects PyTorch MPS for Metal-accelerated
+DenseNet inference. This keeps the existing checksummed PyTorch model bundle
+intact and avoids a second model conversion path.
 
 ## Verify the project
 
@@ -75,6 +89,8 @@ pytest
 For a complete guided walkthrough, see
 [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md). Important safety and interpretation
 limits are documented in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+The local-system architecture and next implementation gates are documented in
+[docs/LOCAL_SYSTEM.md](docs/LOCAL_SYSTEM.md).
 
 ## Repository layout
 

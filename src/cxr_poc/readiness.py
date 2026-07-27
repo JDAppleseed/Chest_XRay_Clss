@@ -38,6 +38,7 @@ REQUIRED_TABLES = {
     "imaging_studies",
     "model_predictions",
     "prediction_findings",
+    "prediction_localizations",
     "clinician_reviews",
     "llm_drafts",
     "llm_tool_logs",

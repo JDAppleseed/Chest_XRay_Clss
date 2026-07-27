@@ -24,8 +24,9 @@ clinical, regulatory, security, or operational validation.
 
 - The fourteen sigmoid outputs are independent statistical scores, not confirmed
   findings or diagnoses.
-- The model does not localize findings and cannot show why a label received its
-  score.
+- The optional CAM path returns coarse, unvalidated activation-derived
+  bounding-box candidates. These are not verified lesion detections or faithful
+  explanations of why a score was produced.
 - Per-label thresholds maximize F1 on one validation split and may overfit that
   split. They are not clinical cutoffs.
 - Rare labels have limited support. For example, the test set contains only 15
@@ -58,6 +59,8 @@ They are workflow demonstration fields, not clinically validated assessments.
   cannot represent a real clinical history.
 - The deterministic mock LLM is a predictable test component, not a clinical
   language model.
+- Local Ollama execution keeps requests on the configured loopback service but
+  does not establish medical correctness, privacy compliance, or model fitness.
 - The real OpenRouter adapter and configured network model are not clinically
   validated. Structured schemas and source checks cannot establish the factual
   or medical correctness of generated text.
@@ -86,6 +89,8 @@ They are workflow demonstration fields, not clinically validated assessments.
 ## Application and operations
 
 - SQLite and a guided CLI are used for a local single-user demonstration.
+- The current classifier uses PyTorch MPS on supported Apple hardware. Runtime
+  acceleration does not change the model's validation limits.
 - There is no production authentication, authorization, audit-log service,
   encryption/key management, backup policy, concurrency design, availability
   target, or disaster recovery.

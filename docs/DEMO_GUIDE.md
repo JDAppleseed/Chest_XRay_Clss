@@ -11,18 +11,18 @@ From the repository root in a VS Code terminal:
 
 ```bash
 source .venv/bin/activate
+export OLLAMA_MODEL='<name-from-ollama-list>'
 python scripts/cxr_cli.py llm-status
 python scripts/cxr_cli.py readiness \
-  --device cpu \
+  --device mps \
   --output artifacts/demo-readiness.json
 ```
 
-Each command requests the OpenRouter API key through a hidden `getpass` prompt.
-Do not paste the key into the shell command, `.env`, chat, source, or logs. Do not
-continue unless status shows `"real_provider_connected": true`,
-`"credential_source": "getpass"`, `"model_capabilities_verified": true`, and the readiness report shows
-`"ready": true`. The status check authenticates the key without making a
-billable model request.
+Ollama is the default provider and must be running on the local loopback service.
+Continue only when status shows `"configured_provider": "ollama"`,
+`"real_provider_connected": true`, `"credential_source": "not_required"`,
+`"network_request_performed": false`, and the readiness report shows
+`"ready": true`.
 
 ## Guided visual workflow
 
@@ -34,8 +34,8 @@ python scripts/cxr_cli.py demo
 
 The CLI then conducts the workflow in order:
 
-1. Authenticates the hidden runtime key, then displays the nonclinical safety
-   notice and real OpenRouter model connection.
+1. Verifies the configured local Ollama model, then displays the nonclinical
+   safety notice and local model connection.
 2. Lists deterministic synthetic subjects and prompts the human to select one.
 3. Deterministically assigns the selected subject one available local
    training-split X-ray from the configured smoke manifest.
@@ -53,11 +53,10 @@ The CLI then conducts the workflow in order:
    thresholds, and threshold flags as unconfirmed model output.
 8. Prompts the simulated clinician to accept, edit, or reject the findings and
    manually enter `not_assessed`, `mild`, `moderate`, or `severe`.
-9. Lets the real OpenRouter model request the persisted synthetic context,
-   classifier record, and clinician review through exactly three allow-listed
-   tools. The terminal shows each tool request and completion plus structured
-   generation and validation progress. The returned structured draft is
-   validated locally before persistence.
+9. Retrieves the persisted synthetic context, classifier record, and clinician
+   review through exactly three allow-listed local tools, then sends only those
+   bounded records to Ollama. The returned structured draft is validated locally
+   before persistence.
 10. Displays the draft and a high-level record-derived decision trace.
 11. Opens a multi-turn clinician–LLM discussion. Ask about interpretations,
     differential considerations, care pathways, tests, treatments, medications,
@@ -67,9 +66,8 @@ The CLI then conducts the workflow in order:
 13. Generates and prints the final patient-friendly message only after explicit
     approval, followed by the complete record identifiers and workflow state.
 
-If OpenRouter returns text that remains structurally invalid after one repair
-attempt, the CLI still displays that raw response with an unvalidated warning.
-It does not save the invalid text as a workflow draft.
+If Ollama returns structurally invalid output, the CLI displays an unvalidated
+warning and does not save the text as a workflow draft.
 
 On a headless machine, use:
 
@@ -121,13 +119,12 @@ have distinct identifiers. None overwrites the previous stage.
 - “The fourteen scores are independent unconfirmed outputs, not diagnoses.”
 - “The simulated clinician creates a separate review and types severity
   manually; confidence never becomes severity.”
-- “The real OpenRouter model receives bounded records from the classifier
-  workflow and synthetic patient database only through three validated tools
-  after human review.”
+- “The local Ollama model receives only bounded records retrieved through three
+  validated tools after human review.”
 - “The draft remains unapproved until the human explicitly accepts or edits it.”
 - “The final message is generated only from approved content.”
-- “A real external LLM is connected, but no real clinical system, real patient
-  data, or patient-contact mechanism is connected.”
+- “The LLM runs locally, and no real clinical system, real patient data, or
+  patient-contact mechanism is connected.”
 
 ## Safe failure demonstrations
 
@@ -141,9 +138,15 @@ have distinct identifiers. None overwrites the previous stage.
 
 Do not tamper with the verified final bundle itself.
 
-## OpenRouter troubleshooting
+## Local Ollama troubleshooting
 
-The provider uses staged requests: one or more required tool-only turns retrieve
+Confirm Ollama is running and the selected model appears in `ollama list`.
+`OLLAMA_BASE_URL` must remain an unauthenticated loopback HTTP endpoint. Models
+that cannot satisfy the structured JSON schema fail closed and create no draft.
+
+## Optional OpenRouter troubleshooting
+
+When `LLM_PROVIDER=openrouter`, the provider uses staged requests: one or more required tool-only turns retrieve
 the three bounded records, followed by a separate strict structured-output turn.
 It does not send `parallel_tool_calls`, because the configured DeepSeek model
 does not advertise that parameter.

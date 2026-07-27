@@ -86,10 +86,10 @@ steps.
 - May call only `get_case_context`, `get_model_predictions`, and
   `get_clinician_review`.
 - Starts with isolated context for each study.
-- Uses the real OpenRouter adapter by default; the deterministic mock is explicit
-  offline/test mode.
-- Authenticates an API key collected through `getpass` and retained only in the
-  current process.
+- Uses loopback-only Ollama by default; OpenRouter is optional and the
+  deterministic mock is explicit offline/test mode.
+- Requires no credential for Ollama. Optional OpenRouter authentication is
+  collected through `getpass` and retained only in the current process.
 - Uses Pydantic-generated strict tool/output schemas and a five-turn maximum.
 - Cannot save, approve, contact a patient, place an order, or write to the
   database directly.

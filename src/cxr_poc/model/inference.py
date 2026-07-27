@@ -19,6 +19,10 @@ from torch import nn
 from cxr_poc import SAFETY_NOTICE
 from cxr_poc.data.dataset import build_image_transform
 from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES
+from cxr_poc.model.localization import (
+    BoundingBoxCandidate,
+    run_dense_classifier_with_cam,
+)
 from cxr_poc.model.network import build_densenet121
 
 
@@ -43,7 +47,7 @@ class InferenceResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     educational_only: Literal[True] = True
     clinical_use: Literal[False] = False
     safety_notice: str = SAFETY_NOTICE
@@ -58,6 +62,7 @@ class InferenceResult(BaseModel):
     created_at_utc: datetime
     label_order: tuple[str, ...] = Field(min_length=1)
     findings: tuple[FindingPrediction, ...] = Field(min_length=1)
+    localization_candidates: tuple[BoundingBoxCandidate, ...] = ()
 
     @property
     def positive_labels(self) -> tuple[str, ...]:
@@ -269,12 +274,20 @@ class LocalModelBundle:
             raise BundleError(f"Inference image does not exist: {resolved_image}")
         try:
             with Image.open(resolved_image) as source_image:
+                image_width, image_height = source_image.size
                 image = build_image_transform(self.image_size)(source_image.convert("L"))
         except (OSError, ValueError) as error:
             raise BundleError(f"Could not decode inference image: {resolved_image}") from error
 
         with torch.inference_mode():
-            logits = self.model(image.unsqueeze(0).to(self.device))
+            logits, localization_candidates = run_dense_classifier_with_cam(
+                self.model,
+                image.unsqueeze(0).to(self.device),
+                labels=self.labels,
+                thresholds=self.thresholds,
+                image_width=image_width,
+                image_height=image_height,
+            )
             probabilities = torch.sigmoid(logits).detach().cpu().numpy()
         if probabilities.shape != (1, len(self.labels)):
             raise BundleError(
@@ -304,4 +317,5 @@ class LocalModelBundle:
             created_at_utc=datetime.now(UTC),
             label_order=self.labels,
             findings=findings,
+            localization_candidates=localization_candidates,
         )

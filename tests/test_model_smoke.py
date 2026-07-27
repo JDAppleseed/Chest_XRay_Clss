@@ -149,6 +149,64 @@ def test_frozen_test_thresholds_are_not_reoptimized() -> None:
     assert metrics["per_label"]["Atelectasis"]["f1"] == 0.0
 
 
+def test_extended_metrics_report_discrimination_calibration_and_error_counts() -> None:
+    targets = np.array(
+        [[1, 0], [1, 0], [0, 1], [0, 1]],
+        dtype=np.int64,
+    )
+    probabilities = np.array(
+        [[0.9, 0.1], [0.8, 0.7], [0.6, 0.8], [0.2, 0.4]],
+        dtype=np.float64,
+    )
+
+    metrics = calculate_multilabel_metrics_at_thresholds(
+        targets,
+        probabilities,
+        ["Atelectasis", "Effusion"],
+        {"Atelectasis": 0.5, "Effusion": 0.5},
+    )
+
+    atelectasis = metrics["per_label"]["Atelectasis"]
+    assert atelectasis["true_positive"] == 2
+    assert atelectasis["true_negative"] == 1
+    assert atelectasis["false_positive"] == 1
+    assert atelectasis["false_negative"] == 0
+    assert atelectasis["accuracy"] == 0.75
+    assert atelectasis["sensitivity"] == 1.0
+    assert atelectasis["specificity"] == 0.5
+    assert atelectasis["balanced_accuracy"] == 0.75
+    assert atelectasis["negative_predictive_value"] == 1.0
+    assert atelectasis["matthews_correlation_coefficient"] == pytest.approx(1 / np.sqrt(3))
+    assert atelectasis["brier_score"] == pytest.approx(0.1125)
+    assert atelectasis["log_loss"] > 0
+
+    assert metrics["micro"]["accuracy"] == 0.625
+    assert metrics["samples"]["exact_match_accuracy"] == 0.25
+    assert metrics["samples"]["hamming_loss"] == 0.375
+    assert metrics["samples"]["hamming_accuracy"] == 0.625
+    assert metrics["calibration"]["brier_score"] == pytest.approx(0.16875)
+    assert 0 <= metrics["calibration"]["expected_calibration_error_10_bin"] <= 1
+
+
+def test_extended_metrics_leave_undefined_rates_null_for_missing_classes() -> None:
+    targets = np.zeros((3, 1), dtype=np.int64)
+    probabilities = np.array([[0.1], [0.2], [0.9]], dtype=np.float64)
+
+    metrics = calculate_multilabel_metrics_at_thresholds(
+        targets,
+        probabilities,
+        ["Hernia"],
+        {"Hernia": 0.5},
+    )
+
+    hernia = metrics["per_label"]["Hernia"]
+    assert hernia["sensitivity"] is None
+    assert hernia["balanced_accuracy"] is None
+    assert hernia["specificity"] == pytest.approx(2 / 3)
+    assert hernia["positive_support"] == 0
+    assert hernia["negative_support"] == 3
+
+
 def test_smoke_training_configuration_uses_required_contract() -> None:
     settings = load_training_settings(ROOT / "configs" / "smoke.yaml")
 

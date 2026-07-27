@@ -402,18 +402,20 @@ def test_llm_records_are_append_only(
         session.rollback()
 
 
-def test_llm_settings_default_to_mock_and_fail_closed(
+def test_llm_settings_default_to_local_ollama_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name in (
         "LLM_PROVIDER",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
         "OPENROUTER_API_KEY",
         "TAVILY_API_KEY",
         "ENABLE_WEB_SEARCH",
         "LLM_MAX_AGENT_TURNS",
     ):
         monkeypatch.delenv(name, raising=False)
-    assert LLMSettings.from_environment().provider == "mock"
+    assert LLMSettings.from_environment().provider == "ollama"
 
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("OPENROUTER_API_KEY", "environment-secret-must-be-ignored")

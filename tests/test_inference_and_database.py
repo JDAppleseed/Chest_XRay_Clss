@@ -18,6 +18,7 @@ from cxr_poc.database.models import (
     ImmutableRecordError,
     ModelPrediction,
     PredictionFinding,
+    PredictionLocalization,
     SyntheticPatient,
 )
 from cxr_poc.database.repository import (
@@ -42,6 +43,7 @@ from cxr_poc.model.inference import (
     InferenceResult,
     LocalModelBundle,
 )
+from cxr_poc.model.localization import BoundingBoxCandidate
 
 LABELS = (
     "Atelectasis",
@@ -161,6 +163,23 @@ def _inference_result(image_path: Path) -> InferenceResult:
         created_at_utc=datetime.now(UTC),
         label_order=LABELS,
         findings=findings,
+        localization_candidates=(
+            BoundingBoxCandidate(
+                label_index=0,
+                label=LABELS[0],
+                classification_probability=0.75,
+                classification_threshold=0.5,
+                x_min=0,
+                y_min=0,
+                x_max=8,
+                y_max=8,
+                image_width=16,
+                image_height=16,
+                heatmap_threshold=0.6,
+                feature_map_width=7,
+                feature_map_height=7,
+            ),
+        ),
     )
 
 
@@ -251,6 +270,10 @@ def test_synthetic_prediction_and_review_are_persisted_append_only(
         assert history.association_notice.endswith("demonstration patient only.")
         assert len(history.predictions) == 1
         assert len(history.predictions[0].findings) == 14
+        assert len(history.predictions[0].localizations) == 1
+        assert history.predictions[0].localizations[0].validation_status == (
+            "unvalidated_candidate"
+        )
         assert history.predictions[0].bundle_manifest_sha256 == "b" * 64
         assert history.predictions[0].training_manifest_sha256 == "a" * 64
         assert history.predictions[0].model_input_sha256 == _sha256(image_path)
@@ -267,6 +290,7 @@ def test_synthetic_prediction_and_review_are_persisted_append_only(
         assert session.scalar(select(func.count()).select_from(SyntheticPatient)) == 3
         assert session.scalar(select(func.count()).select_from(ModelPrediction)) == 1
         assert session.scalar(select(func.count()).select_from(PredictionFinding)) == 14
+        assert session.scalar(select(func.count()).select_from(PredictionLocalization)) == 1
         assert session.scalar(select(func.count()).select_from(ClinicianReview)) == 1
 
     with database.session() as session:

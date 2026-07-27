@@ -45,6 +45,7 @@ from cxr_poc.llm.providers import (
     ClinicianChatLLMProvider,
     DeterministicMockProvider,
     LLMProvider,
+    OllamaProvider,
     OpenRouterProvider,
     ProviderError,
     ProviderResponseError,
@@ -230,11 +231,11 @@ def _service(
 
 
 def _load_provider() -> tuple[LLMSettings, LLMProvider, dict[str, Any]]:
-    provider_name = os.environ.get("LLM_PROVIDER", "openrouter").strip().lower()
+    provider_name = os.environ.get("LLM_PROVIDER", "ollama").strip().lower()
     runtime_secrets = collect_runtime_secrets(llm_provider=provider_name)
     llm_settings = LLMSettings.from_environment(
         openrouter_api_key=runtime_secrets.openrouter_api_key,
-        provider_default="openrouter",
+        provider_default="ollama",
     )
     if llm_settings.provider == "mock":
         provider: LLMProvider = DeterministicMockProvider(llm_settings.mock_model)
@@ -246,16 +247,21 @@ def _load_provider() -> tuple[LLMSettings, LLMProvider, dict[str, Any]]:
             "real_provider_connected": False,
             "credential_source": "not_required",
             "model_capabilities_verified": False,
+            "local_request_performed": False,
             "network_request_performed": False,
             "billable_model_request_performed": False,
         }
         return llm_settings, provider, status
 
-    openrouter = OpenRouterProvider(llm_settings)
-    set_progress_callback = getattr(openrouter, "set_progress_callback", None)
+    if llm_settings.provider == "ollama":
+        configured_provider: LLMProvider = OllamaProvider(llm_settings)
+    else:
+        configured_provider = OpenRouterProvider(llm_settings)
+    set_progress_callback = getattr(configured_provider, "set_progress_callback", None)
     if callable(set_progress_callback):
         set_progress_callback(lambda message: print(f"  ↳ LLM progress: {message}"))
-    connection = openrouter.check_connection()
+    connection = configured_provider.check_connection()
+    is_local = connection.provider == "ollama"
     status = {
         "configured_provider": connection.provider,
         "provider_model": connection.model,
@@ -265,10 +271,11 @@ def _load_provider() -> tuple[LLMSettings, LLMProvider, dict[str, Any]]:
         "credential_source": connection.credential_source,
         "endpoint": connection.endpoint,
         "model_capabilities_verified": connection.model_capabilities_verified,
-        "network_request_performed": True,
+        "local_request_performed": is_local,
+        "network_request_performed": not is_local,
         "billable_model_request_performed": False,
     }
-    return llm_settings, openrouter, status
+    return llm_settings, configured_provider, status
 
 
 def _patient_id(
@@ -465,6 +472,15 @@ def _print_snapshot_for_human(snapshot: StudyWorkflowSnapshot) -> None:
             f"  {finding.label:<24} {finding.probability:>10.4f}  "
             f"{finding.threshold:>9.4f}  {'yes' if finding.threshold_positive else 'no'}"
         )
+    if snapshot.prediction.localization_candidates:
+        print("\nCoarse CAM localization candidates — unvalidated, not lesion detections")
+        for candidate in snapshot.prediction.localization_candidates:
+            print(
+                f"  {candidate.label:<24} "
+                f"x={candidate.x_min}:{candidate.x_max} "
+                f"y={candidate.y_min}:{candidate.y_max} "
+                f"({candidate.image_width}x{candidate.image_height})"
+            )
     print(
         "\nThreshold status is not severity. Severity must be assigned manually "
         "by the simulated clinician."
@@ -587,7 +603,12 @@ def _run_guided_demo(
 ) -> int:
     service = _service(settings, llm_settings, provider)
     print(SAFETY_NOTICE)
-    if connection_status["real_provider_connected"]:
+    if connection_status["configured_provider"] == "ollama":
+        print(
+            "LLM connection: local Ollama loopback service; "
+            f"model {connection_status['provider_model']}."
+        )
+    elif connection_status["real_provider_connected"]:
         print(
             "LLM connection: OpenRouter authenticated through a hidden getpass "
             f"prompt; model {connection_status['provider_model']}."

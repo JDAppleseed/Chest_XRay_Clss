@@ -54,6 +54,20 @@ class OpenRouterConnection(BaseModel):
     model_capabilities_verified: Literal[True] = True
 
 
+class OllamaConnection(BaseModel):
+    """Non-secret result of finding a configured model in local Ollama."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: Literal["ollama"] = "ollama"
+    connected: Literal[True] = True
+    model: str
+    endpoint: str
+    credential_source: Literal["not_required"] = "not_required"
+    model_available: Literal[True] = True
+    model_capabilities_verified: Literal[False] = False
+
+
 def format_case_context(case: CaseContext) -> tuple[str, ...]:
     """Create the only synthetic-patient facts permitted in a draft."""
 
@@ -232,6 +246,252 @@ class DeterministicMockProvider:
             "or escalation options. Treatment choices would depend on a real assessment and "
             "are presented here only to simulate clinician–LLM collaboration. Not for clinical use."
         )
+
+
+OllamaTransport = Callable[[str, str, dict[str, Any] | None], dict[str, Any]]
+
+
+class OllamaProvider:
+    """Loopback-only Ollama adapter with Pydantic-validated structured output."""
+
+    def __init__(
+        self,
+        settings: LLMSettings,
+        *,
+        transport: OllamaTransport | None = None,
+    ) -> None:
+        if settings.provider != "ollama":
+            raise ValueError("OllamaProvider requires validated Ollama settings.")
+        self._settings = settings
+        self._transport = transport or self._request_json
+        self._progress_callback: Callable[[str], None] | None = None
+
+    @property
+    def provider_name(self) -> str:
+        return "ollama"
+
+    @property
+    def model_name(self) -> str:
+        return self._settings.ollama_model
+
+    def set_progress_callback(self, callback: Callable[[str], None] | None) -> None:
+        """Attach an observable execution trace without exposing hidden reasoning."""
+
+        self._progress_callback = callback
+
+    def _emit_progress(self, message: str) -> None:
+        if self._progress_callback is not None:
+            self._progress_callback(message)
+
+    def check_connection(self) -> OllamaConnection:
+        """Verify that Ollama is reachable and the configured local model exists."""
+
+        payload = self._transport("GET", "/api/tags", None)
+        models = payload.get("models")
+        if not isinstance(models, list):
+            raise ProviderConnectionError("Ollama returned an invalid local model catalog.")
+        available_names = {
+            name
+            for item in models
+            if isinstance(item, dict)
+            for name in (item.get("name"), item.get("model"))
+            if isinstance(name, str)
+        }
+        configured_names = {self.model_name}
+        if ":" not in self.model_name:
+            configured_names.add(f"{self.model_name}:latest")
+        if not configured_names.intersection(available_names):
+            raise ProviderConnectionError(
+                f"The configured Ollama model is not installed locally: {self.model_name}."
+            )
+        return OllamaConnection(
+            model=self.model_name,
+            endpoint=self._settings.ollama_base_url,
+        )
+
+    def generate_clinical_draft(
+        self,
+        *,
+        case: CaseContext,
+        predictions: ModelPredictionContext,
+        review: ClinicianReviewContext,
+    ) -> ClinicalDraft:
+        """Generate a local structured draft from the three bounded source records."""
+
+        exact_contract = {
+            "study_id": case.study_id,
+            "potential_imaging_findings": review.reviewed_findings,
+            "relevant_synthetic_patient_context": format_case_context(case),
+            "missing_or_conflicting_information": case.missing_information,
+            "source_record_identifiers": (
+                case.patient_record_id,
+                case.study_id,
+                predictions.prediction_id,
+                review.review_id,
+            ),
+            "required_clinician_consideration": (
+                f"Simulated clinician-assigned severity: {review.clinician_assigned_severity}."
+            ),
+            "requires_clinician_review": True,
+        }
+        return self._structured_chat(
+            system=(
+                "This is a synthetic chest X-ray research workflow, not clinical use. "
+                "Create a candid clinician-facing draft from only the supplied records. "
+                "Distinguish unconfirmed model outputs from reviewed findings, do not invent "
+                "patient facts, preserve every exact-contract field verbatim, and include the "
+                "not-for-clinical-use limitation."
+            ),
+            user=(
+                "Create the structured draft. Exact contract:\n"
+                f"{json.dumps(exact_contract, sort_keys=True)}\n"
+                "Unconfirmed classifier record:\n"
+                f"{predictions.model_dump_json()}"
+            ),
+            response_model=ClinicalDraft,
+        )
+
+    def generate_patient_message(
+        self,
+        approved: ApprovedSummaryContext,
+    ) -> PatientMessageDraft:
+        """Generate locally from approved content only."""
+
+        return self._structured_chat(
+            system=(
+                "This is a synthetic research workflow, not clinical use. Produce a "
+                "patient-friendly educational message using only the approved content. "
+                "Preserve the study ID, approval ID, approved summary, and approved next "
+                "steps exactly. Do not invent patient-specific information."
+            ),
+            user=approved.model_dump_json(),
+            response_model=PatientMessageDraft,
+        )
+
+    def generate_clinician_chat_response(
+        self,
+        *,
+        draft: ClinicalDraft,
+        question: str,
+        history: Sequence[dict[str, str]],
+    ) -> str:
+        """Continue a local synthetic-case discussion without persisting chat history."""
+
+        normalized_question = question.strip()
+        if not normalized_question:
+            raise ProviderResponseError("The clinician chat question cannot be empty.")
+        messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    "Discuss this synthetic chest X-ray case with a medical professional. "
+                    "Clearly separate record facts, model inference, uncertainty, and general "
+                    "educational options. Do not invent patient facts. Not for clinical use."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Current structured draft:\n{draft.model_dump_json()}",
+            },
+        ]
+        for item in history[-12:]:
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": normalized_question})
+        self._emit_progress("Sending clinician follow-up to local Ollama.")
+        payload = self._transport(
+            "POST",
+            "/api/chat",
+            {
+                "model": self.model_name,
+                "messages": messages,
+                "stream": False,
+                "options": {"temperature": 0},
+            },
+        )
+        content = self._message_content(payload)
+        self._emit_progress("Local clinician-chat response received.")
+        return content
+
+    def _structured_chat(
+        self,
+        *,
+        system: str,
+        user: str,
+        response_model: type[BaseModel],
+    ) -> Any:
+        self._emit_progress(f"Generating structured output with local {self.model_name}.")
+        payload = self._transport(
+            "POST",
+            "/api/chat",
+            {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{user}\nReturn only JSON matching this schema:\n"
+                            f"{json.dumps(response_model.model_json_schema(), sort_keys=True)}"
+                        ),
+                    },
+                ],
+                "stream": False,
+                "format": response_model.model_json_schema(),
+                "options": {"temperature": 0},
+            },
+        )
+        content = self._message_content(payload)
+        try:
+            result = response_model.model_validate_json(content)
+        except ValidationError as error:
+            diagnostics = OpenRouterProvider._safe_validation_diagnostics(error)
+            raise ProviderResponseError(
+                "Ollama output failed the local Pydantic structure schema "
+                f"({', '.join(diagnostics)}).",
+                display_content=content,
+            ) from error
+        self._emit_progress("Validated local structured output.")
+        return result
+
+    @staticmethod
+    def _message_content(payload: dict[str, Any]) -> str:
+        message = payload.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderResponseError("Ollama returned no completion content.")
+        return content.strip()
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = Request(
+            f"{self._settings.ollama_base_url}{path}",
+            data=body,
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urlopen(request, timeout=180) as response:  # noqa: S310
+                status = getattr(response, "status", 200)
+                parsed = json.loads(response.read().decode("utf-8"))
+        except HTTPError as error:
+            raise ProviderConnectionError(
+                f"Local Ollama request failed (HTTP {error.code})."
+            ) from error
+        except (OSError, URLError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ProviderConnectionError(
+                "Could not reach the configured loopback Ollama service."
+            ) from error
+        if status != 200 or not isinstance(parsed, dict):
+            raise ProviderConnectionError("Ollama returned an invalid response.")
+        return parsed
 
 
 class OpenRouterProvider:
