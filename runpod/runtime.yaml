@@ -1,0 +1,21 @@
+schema_version: 1
+
+container:
+  image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04@sha256:61a4aafb0094cd773f11eefa378929d5a687bd775febeb78eac62fc824141fb5
+  python_version: "3.11"
+  torch_version: "2.4.1"
+  torchvision_version: "0.19.1"
+
+workspace:
+  root: /workspace
+  minimum_free_gb: 50
+
+dataset:
+  expected_image_count: 112120
+  expected_patient_count: 30805
+  metadata_sha256: 88f75094e25ccc0c6f1f9cdfd4b2f94f9379a0ae07d5ff4dcf94242707b07462
+  manifest_sha256: ce879b99b3cd7bebb5825105c4bc654f52775f6f9dfa7788e846cc324f530c2a
+
+environment:
+  requirements_lock: requirements-runpod.lock
+  requirements_lock_sha256: ef7ff1fac3ec20dab77bb4dc3481d8fd3afac79a44666694b6930b7a1f3b4a5a

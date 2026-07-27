@@ -1,0 +1,75 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local environment variables
+.venv/
+.venv-runpod/
+venv/
+.env
+.env.*
+!.env.example
+
+# Packaging outputs
+build/
+dist/
+*.egg-info/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets and service credentials
+kaggle.json
+.kaggle/
+credentials.json
+*service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+known_hosts
+
+# Local shell, assistant, and command history
+.*history
+.history/
+.codex/
+.claude/
+.cursor/
+
+# Dataset content; retain only the usage guide
+data/*
+!data/README.md
+/manifests/
+/backups/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.dcm
+*.dicom
+
+# Generated artifacts; retain only the usage guide
+artifacts/*
+!artifacts/README.md
+runs/
+logs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.log

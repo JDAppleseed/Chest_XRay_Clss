@@ -1,0 +1,162 @@
+# Command-line demonstration guide
+
+> **Educational proof of concept. Not for clinical use.**
+
+This guide supports a five-to-ten-minute local demonstration using only
+deterministic synthetic patients and ignored local image artifacts.
+
+## Pre-demo check
+
+From the repository root in a VS Code terminal:
+
+```bash
+source .venv/bin/activate
+python scripts/cxr_cli.py llm-status
+python scripts/cxr_cli.py readiness \
+  --device cpu \
+  --output artifacts/demo-readiness.json
+```
+
+Each command requests the OpenRouter API key through a hidden `getpass` prompt.
+Do not paste the key into the shell command, `.env`, chat, source, or logs. Do not
+continue unless status shows `"real_provider_connected": true`,
+`"credential_source": "getpass"`, `"model_capabilities_verified": true`, and the readiness report shows
+`"ready": true`. The status check authenticates the key without making a
+billable model request.
+
+## Guided visual workflow
+
+Start the primary demonstration:
+
+```bash
+python scripts/cxr_cli.py demo
+```
+
+The CLI then conducts the workflow in order:
+
+1. Authenticates the hidden runtime key, then displays the nonclinical safety
+   notice and real OpenRouter model connection.
+2. Lists deterministic synthetic subjects and prompts the human to select one.
+3. Deterministically assigns the selected subject one available local
+   training-split X-ray from the configured smoke manifest.
+4. Renders the actual X-ray pixels directly in the terminal together with the
+   synthetic demographics, local path, view position, image dimensions, source
+   grouping, manifest version/split, checksum, and synthetic-association notice.
+   Dataset reference labels are deliberately withheld. The default copy-safe
+   luminance renderer remains visible in terminal transcripts; set
+   `demo_images.terminal_truecolor: true` only for a terminal known to preserve
+   ANSI foreground/background colors.
+5. Opens the same image in the operating system viewer when available.
+6. Verifies the complete model bundle, runs the classifier, and persists a new
+   synthetic-patient study plus immutable prediction.
+7. Displays synthetic patient context and all fourteen probabilities, frozen
+   thresholds, and threshold flags as unconfirmed model output.
+8. Prompts the simulated clinician to accept, edit, or reject the findings and
+   manually enter `not_assessed`, `mild`, `moderate`, or `severe`.
+9. Lets the real OpenRouter model request the persisted synthetic context,
+   classifier record, and clinician review through exactly three allow-listed
+   tools. The terminal shows each tool request and completion plus structured
+   generation and validation progress. The returned structured draft is
+   validated locally before persistence.
+10. Displays the draft and a high-level record-derived decision trace.
+11. Opens a multi-turn clinician–LLM discussion. Ask about interpretations,
+    differential considerations, care pathways, tests, treatments, medications,
+    monitoring, or escalation; enter `done` to continue.
+12. Asks the human to approve or edit the patient-friendly summary and
+    educational next steps.
+13. Generates and prints the final patient-friendly message only after explicit
+    approval, followed by the complete record identifiers and workflow state.
+
+If OpenRouter returns text that remains structurally invalid after one repair
+attempt, the CLI still displays that raw response with an unvalidated warning.
+It does not save the invalid text as a workflow draft.
+
+On a headless machine, use:
+
+```bash
+python scripts/cxr_cli.py demo --no-open-image
+```
+
+The terminal-native X-ray preview and full metadata panel remain visible; only
+the additional host viewer is disabled.
+
+For the configured multi-label positive demonstration, select subject `4`
+(`SYN-000004`). Its configuration-owned override selects
+`00017823_000.png`; reference dataset labels remain withheld from the
+interactive workflow.
+
+## Reusing command arguments
+
+For a smoother live demonstration, preselect non-subjective inputs while leaving
+the human review and approval interactive:
+
+```bash
+python scripts/cxr_cli.py demo \
+  --patient-key SYN-000001 \
+  --device cpu
+```
+
+Use `--image <local-png-or-jpeg> --view-position PA|AP` only to intentionally
+override the subject-linked catalog image.
+
+## Inspect an existing completed workflow
+
+Individual commands return structured JSON:
+
+```bash
+python scripts/cxr_cli.py patients
+python scripts/cxr_cli.py studies --patient-key SYN-000001
+python scripts/cxr_cli.py show --study-id <study-id>
+python scripts/cxr_cli.py history --study-id <study-id>
+python scripts/cxr_cli.py state --study-id <study-id>
+```
+
+Point out that prediction, review, draft, approval, and patient-message records
+have distinct identifiers. None overwrites the previous stage.
+
+## Suggested narration
+
+- “The image is shown separately so the human can inspect what the classifier is
+  processing.”
+- “The fourteen scores are independent unconfirmed outputs, not diagnoses.”
+- “The simulated clinician creates a separate review and types severity
+  manually; confidence never becomes severity.”
+- “The real OpenRouter model receives bounded records from the classifier
+  workflow and synthetic patient database only through three validated tools
+  after human review.”
+- “The draft remains unapproved until the human explicitly accepts or edits it.”
+- “The final message is generated only from approved content.”
+- “A real external LLM is connected, but no real clinical system, real patient
+  data, or patient-contact mechanism is connected.”
+
+## Safe failure demonstrations
+
+- Answer `no` at approval and observe that no patient message is created.
+- Run `message --study-id <unapproved-study-id>` and observe the nonzero,
+  approval-gated failure.
+- Enter an `edit` review identical to the model threshold-positive set and
+  observe fail-closed validation.
+- Run readiness against a missing or altered temporary bundle copy and observe a
+  nonzero exit.
+
+Do not tamper with the verified final bundle itself.
+
+## OpenRouter troubleshooting
+
+The provider uses staged requests: one or more required tool-only turns retrieve
+the three bounded records, followed by a separate strict structured-output turn.
+It does not send `parallel_tool_calls`, because the configured DeepSeek model
+does not advertise that parameter.
+
+If generation fails, the CLI reports only safe diagnostics such as HTTP status,
+typed error code, and request identifier. It never prints the API key, response
+body, or upstream message. Common actionable statuses are 402 for insufficient
+credits, 429 for rate limiting, 502 for provider failure, and 503 when no
+provider currently satisfies the required parameters. Retry transient
+429/502/503 failures; resolve account credit for 402.
+
+## After the demo
+
+- Leave generated files under ignored `artifacts/`.
+- Do not commit the SQLite database, normalized images, model bundle, readiness
+  report, credentials, or dataset content.

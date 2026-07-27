@@ -1,0 +1,79 @@
+project:
+  name: chest-xray-cds-poc
+  profile: gpu_smoke
+  educational_only: true
+
+reproducibility:
+  seed: 20260722
+
+paths:
+  metadata_csv: /workspace/chest-xray14/Data_Entry_2017.csv
+  images_dir: /workspace/chest-xray14
+  manifests_dir: /workspace/chest-xray-cds-poc/manifests
+  artifacts_dir: /workspace/chest-xray-cds-poc/artifacts/gpu_smoke
+
+data:
+  sample_size: null
+  patient_id_column: Patient ID
+  patient_id_pattern: "^[0-9]+$"
+  filename_column: Image Index
+  allowed_image_extensions:
+    - .png
+  labels_column: Finding Labels
+  label_separator: "|"
+  view_position_column: View Position
+  allowed_view_positions:
+    - PA
+    - AP
+  no_finding_value: No Finding
+  split:
+    strategy: patient
+    train: 0.70
+    validation: 0.15
+    test: 0.15
+  labels:
+    - Atelectasis
+    - Cardiomegaly
+    - Effusion
+    - Infiltration
+    - Mass
+    - Nodule
+    - Pneumonia
+    - Pneumothorax
+    - Consolidation
+    - Edema
+    - Emphysema
+    - Fibrosis
+    - Pleural_Thickening
+    - Hernia
+
+manifest:
+  version: 1
+
+model:
+  version: densenet121-gpu-smoke-v1
+  architecture: densenet121
+  imagenet_pretrained: true
+  image_size: 224
+  grayscale_to_rgb: true
+  freeze_backbone: false
+
+augmentation:
+  horizontal_flip: false
+
+training:
+  epochs: 1
+  batch_size: 8
+  num_workers: 2
+  device: cuda
+  optimizer: adamw
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  loss: bce_with_logits
+  mixed_precision_on_cuda: true
+  validation_checkpointing: true
+  early_stopping_patience: 2
+  default_threshold: 0.5
+  resume_from_checkpoint: null
+  max_train_batches: 2
+  max_validation_batches: 2

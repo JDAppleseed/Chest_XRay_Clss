@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chest-xray-cds-poc"
+version = "0.1.0"
+description = "Safety-constrained chest X-ray AI demo with verified inference, structured LLM drafting, and human approval gates"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "openai>=2.47,<3",
+    "pandas>=2.2,<3",
+    "pillow>=10,<12",
+    "pydantic>=2.7,<3",
+    "pyyaml>=6,<7",
+    "scikit-learn>=1.4,<2",
+    "sqlalchemy>=2,<3",
+    "tensorboard>=2.16,<3",
+    "torch>=2.3,<3",
+    "torchvision>=0.18,<1",
+]
+
+[project.optional-dependencies]
+data = [
+    "kagglehub>=0.4,<1",
+    "requests>=2.31,<3",
+]
+dev = [
+    "pytest>=8,<10",
+    "ruff>=0.6,<1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers"
+testpaths = ["tests"]
+pythonpath = [".", "src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["artifacts", "data"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
