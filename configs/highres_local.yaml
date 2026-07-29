@@ -1,0 +1,100 @@
+project:
+  name: chest-xray-cds-poc
+  profile: highres_local
+  educational_only: true
+
+reproducibility:
+  seed: 20260722
+
+paths:
+  metadata_csv: data/raw/nih_chestxray14_full/Data_Entry_2017.csv
+  images_dir: data/raw/nih_chestxray14_full
+  manifests_dir: data/full_manifests
+  artifacts_dir: artifacts/highres_local
+
+data:
+  sample_size: null
+  patient_id_column: Patient ID
+  patient_id_pattern: "^[0-9]+$"
+  filename_column: Image Index
+  allowed_image_extensions:
+    - .png
+  labels_column: Finding Labels
+  label_separator: "|"
+  view_position_column: View Position
+  allowed_view_positions:
+    - PA
+    - AP
+  no_finding_value: No Finding
+  split:
+    strategy: patient
+    train: 0.70
+    validation: 0.15
+    test: 0.15
+  labels:
+    - Atelectasis
+    - Cardiomegaly
+    - Effusion
+    - Infiltration
+    - Mass
+    - Nodule
+    - Pneumonia
+    - Pneumothorax
+    - Consolidation
+    - Edema
+    - Emphysema
+    - Fibrosis
+    - Pleural_Thickening
+    - Hernia
+
+manifest:
+  version: 1
+
+model:
+  version: densenet121-nih-1024-asl-v2
+  architecture: densenet121
+  imagenet_pretrained: true
+  image_size: 1024
+  grayscale_to_rgb: true
+  freeze_backbone: false
+  dropout: 0.2
+
+augmentation:
+  horizontal_flip: false
+  rotation_degrees: 5.0
+  translate_fraction: 0.02
+  scale_range:
+    - 0.95
+    - 1.05
+  brightness: 0.1
+  contrast: 0.1
+
+training:
+  epochs: 15
+  batch_size: 1
+  gradient_accumulation_steps: 32
+  num_workers: 2
+  device: mps
+  optimizer: adamw
+  learning_rate: 0.0003
+  backbone_learning_rate: 0.0001
+  weight_decay: 0.0005
+  loss: asymmetric
+  positive_weight_exponent: 0.5
+  positive_weight_cap: 20.0
+  asymmetric_gamma_negative: 4.0
+  asymmetric_gamma_positive: 1.0
+  asymmetric_clip: 0.05
+  mixed_precision_on_cuda: true
+  mixed_precision_on_mps: true
+  mixed_precision_dtype: bfloat16
+  validation_checkpointing: true
+  checkpoint_metric: macro_auprc
+  scheduler_patience: 1
+  scheduler_factor: 0.5
+  scheduler_min_learning_rate: 0.0000001
+  early_stopping_patience: 4
+  default_threshold: 0.5
+  resume_from_checkpoint: null
+  max_train_batches: null
+  max_validation_batches: null

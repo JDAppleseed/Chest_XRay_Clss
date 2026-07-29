@@ -3,7 +3,7 @@
 Dataset content is intentionally excluded from Git. Do not place real patient
 data in this project.
 
-Milestone 2 implements NIH ChestX-ray14 metadata validation, complete-patient
+The data layer implements NIH ChestX-ray14 metadata validation, complete-patient
 smoke sampling, versioned manifests, checksums, and patient-level splitting.
 
 Expected local paths are reserved as follows:
@@ -116,3 +116,18 @@ archives. It copies the full metadata CSV and only the selected images to the
 paths configured by `smoke.yaml`. `archive_subset_source.json` records the source
 container/member and SHA-256 for every copied image. Run the manifest builder
 afterward to validate the data and assign patient-isolated splits.
+
+The 1024-pixel research profiles expect the full local package:
+
+```text
+data/raw/nih_chestxray14_full/
+├── Data_Entry_2017.csv
+├── BBox_List_2017.csv
+└── images_*/images/*.png
+```
+
+`configs/highres_local.yaml` uses the complete classification manifest under
+`data/full_manifests/`. `configs/localization_1024.yaml` verifies the supplied
+box CSV against that same patient split and writes its own ignored manifest under
+`data/localization_manifests/`. Dataset files and generated manifests must remain
+untracked.

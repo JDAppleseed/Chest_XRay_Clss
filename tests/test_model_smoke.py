@@ -15,6 +15,7 @@ import cxr_poc.model.train as training_module
 from cxr_poc.data.dataset import ChestXrayManifestDataset, load_manifest_contract
 from cxr_poc.data.manifest import ManifestError
 from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES, FinalizationError
+from cxr_poc.model.inference import BundleError, LocalModelBundle
 from cxr_poc.model.metrics import (
     calculate_multilabel_metrics,
     calculate_multilabel_metrics_at_thresholds,
@@ -149,6 +150,64 @@ def test_frozen_test_thresholds_are_not_reoptimized() -> None:
     assert metrics["per_label"]["Atelectasis"]["f1"] == 0.0
 
 
+def test_extended_metrics_report_discrimination_calibration_and_error_counts() -> None:
+    targets = np.array(
+        [[1, 0], [1, 0], [0, 1], [0, 1]],
+        dtype=np.int64,
+    )
+    probabilities = np.array(
+        [[0.9, 0.1], [0.8, 0.7], [0.6, 0.8], [0.2, 0.4]],
+        dtype=np.float64,
+    )
+
+    metrics = calculate_multilabel_metrics_at_thresholds(
+        targets,
+        probabilities,
+        ["Atelectasis", "Effusion"],
+        {"Atelectasis": 0.5, "Effusion": 0.5},
+    )
+
+    atelectasis = metrics["per_label"]["Atelectasis"]
+    assert atelectasis["true_positive"] == 2
+    assert atelectasis["true_negative"] == 1
+    assert atelectasis["false_positive"] == 1
+    assert atelectasis["false_negative"] == 0
+    assert atelectasis["accuracy"] == 0.75
+    assert atelectasis["sensitivity"] == 1.0
+    assert atelectasis["specificity"] == 0.5
+    assert atelectasis["balanced_accuracy"] == 0.75
+    assert atelectasis["negative_predictive_value"] == 1.0
+    assert atelectasis["matthews_correlation_coefficient"] == pytest.approx(1 / np.sqrt(3))
+    assert atelectasis["brier_score"] == pytest.approx(0.1125)
+    assert atelectasis["log_loss"] > 0
+
+    assert metrics["micro"]["accuracy"] == 0.625
+    assert metrics["samples"]["exact_match_accuracy"] == 0.25
+    assert metrics["samples"]["hamming_loss"] == 0.375
+    assert metrics["samples"]["hamming_accuracy"] == 0.625
+    assert metrics["calibration"]["brier_score"] == pytest.approx(0.16875)
+    assert 0 <= metrics["calibration"]["expected_calibration_error_10_bin"] <= 1
+
+
+def test_extended_metrics_leave_undefined_rates_null_for_missing_classes() -> None:
+    targets = np.zeros((3, 1), dtype=np.int64)
+    probabilities = np.array([[0.1], [0.2], [0.9]], dtype=np.float64)
+
+    metrics = calculate_multilabel_metrics_at_thresholds(
+        targets,
+        probabilities,
+        ["Hernia"],
+        {"Hernia": 0.5},
+    )
+
+    hernia = metrics["per_label"]["Hernia"]
+    assert hernia["sensitivity"] is None
+    assert hernia["balanced_accuracy"] is None
+    assert hernia["specificity"] == pytest.approx(2 / 3)
+    assert hernia["positive_support"] == 0
+    assert hernia["negative_support"] == 3
+
+
 def test_smoke_training_configuration_uses_required_contract() -> None:
     settings = load_training_settings(ROOT / "configs" / "smoke.yaml")
 
@@ -244,6 +303,7 @@ def test_reserved_test_is_evaluated_once_after_freeze_and_bundle_reloads(
     config["training"]["epochs"] = 1
     config["training"]["batch_size"] = 1
     config["training"]["device"] = "cpu"
+    config["training"]["loss"] = "asymmetric"
     config_path = tmp_path / "finalize.yaml"
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
@@ -261,6 +321,40 @@ def test_reserved_test_is_evaluated_once_after_freeze_and_bundle_reloads(
             confirm_test_evaluation=False,
         )
 
+    mismatched_config = dict(config)
+    mismatched_config["model"] = dict(config["model"])
+    mismatched_config["model"]["image_size"] = 32
+    mismatched_config_path = tmp_path / "mismatched-finalize.yaml"
+    mismatched_config_path.write_text(
+        yaml.safe_dump(mismatched_config, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(FinalizationError, match="byte-for-byte identical"):
+        finalization_module.evaluate_and_bundle(
+            mismatched_config_path,
+            training_outputs.run_dir,
+            confirm_test_evaluation=True,
+        )
+
+    best_checkpoint_path = training_outputs.run_dir / "best_model.pt"
+    original_checkpoint_bytes = best_checkpoint_path.read_bytes()
+    incompatible_checkpoint = torch.load(
+        best_checkpoint_path,
+        map_location="cpu",
+        weights_only=True,
+    )
+    incompatible_checkpoint["training_contract_sha256"] = "0" * 64
+    torch.save(incompatible_checkpoint, best_checkpoint_path)
+    try:
+        with pytest.raises(FinalizationError, match="Best checkpoint is incompatible"):
+            finalization_module.evaluate_and_bundle(
+                config_path,
+                training_outputs.run_dir,
+                confirm_test_evaluation=True,
+            )
+    finally:
+        best_checkpoint_path.write_bytes(original_checkpoint_bytes)
+
     outputs = finalization_module.evaluate_and_bundle(
         config_path,
         training_outputs.run_dir,
@@ -272,16 +366,44 @@ def test_reserved_test_is_evaluated_once_after_freeze_and_bundle_reloads(
         {path.name for path in outputs.bundle_dir.iterdir() if path.is_file()}
     )
     test_metrics = json.loads(outputs.test_metrics_path.read_text(encoding="utf-8"))
+    validation_metrics = json.loads(
+        (outputs.bundle_dir / "validation_metrics.json").read_text(encoding="utf-8")
+    )
+    bundle_manifest = json.loads(
+        (outputs.bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8")
+    )
+    prediction_manifest = json.loads(
+        (outputs.test_predictions_dir / "prediction_manifest.json").read_text(encoding="utf-8")
+    )
     bundle_training_manifest = json.loads(
         (outputs.bundle_dir / "training_manifest.json").read_text(encoding="utf-8")
     )
     assert test_metrics["image_count"] == 1
+    assert validation_metrics["loss_name"] == "mean_binary_cross_entropy"
+    assert validation_metrics["optimization_loss_name"] == "asymmetric"
+    assert validation_metrics["loss"] == pytest.approx(validation_metrics["macro"]["log_loss"])
+    assert test_metrics["loss_name"] == "mean_binary_cross_entropy"
+    assert test_metrics["optimization_loss_name"] == "asymmetric"
+    assert test_metrics["loss"] == pytest.approx(test_metrics["macro"]["log_loss"])
+    assert test_metrics["optimization_loss"] != pytest.approx(test_metrics["loss"])
     assert all(
         values["threshold_source"] == "validation_frozen"
         for values in test_metrics["per_label"].values()
     )
     assert bundle_training_manifest["training_phase_test_split_evaluated"] is False
     assert bundle_training_manifest["final_test_evaluated_after_threshold_freeze"] is True
+    model_sha256 = hashlib.sha256((outputs.bundle_dir / "model.pt").read_bytes()).hexdigest()
+    assert bundle_manifest["model_artifact_sha256"] == model_sha256
+    assert prediction_manifest["model_artifact_sha256"] == model_sha256
+    assert (
+        bundle_manifest["test_prediction_artifact"]["prediction_manifest_sha256"]
+        == hashlib.sha256(
+            (outputs.test_predictions_dir / "prediction_manifest.json").read_bytes()
+        ).hexdigest()
+    )
+    assert set(bundle_manifest["test_prediction_artifact"]["file_sha256"]) == set(
+        bundle_manifest["test_prediction_artifact"]["required_files"]
+    )
 
     with pytest.raises(FinalizationError, match="not rerun"):
         finalization_module.evaluate_and_bundle(
@@ -289,3 +411,11 @@ def test_reserved_test_is_evaluated_once_after_freeze_and_bundle_reloads(
             training_outputs.run_dir,
             confirm_test_evaluation=True,
         )
+
+    predictions_path = outputs.test_predictions_dir / "predictions.csv"
+    predictions_path.write_text(
+        predictions_path.read_text(encoding="utf-8").replace("0.", "0.1", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleError, match="test-prediction checksum mismatch"):
+        LocalModelBundle.load(outputs.bundle_dir, device="cpu")

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES
+from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES, BUNDLE_TEST_PREDICTION_FILES
 
 REQUIRED_RUN_FILES = (
     "best_model.pt",
@@ -67,6 +67,7 @@ def create_run_snapshot(
             source / "test_metrics.json",
             source / "model_bundle" / "bundle_manifest.json",
             *(source / "model_bundle" / name for name in BUNDLE_REQUIRED_FILES),
+            *(source / "model_bundle" / name for name in BUNDLE_TEST_PREDICTION_FILES),
         ]
         missing_final = [
             path.relative_to(source).as_posix() for path in final_paths if not path.is_file()

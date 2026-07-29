@@ -16,6 +16,7 @@ from cxr_poc.database.models import (
     ImagingStudy,
     ModelPrediction,
     PredictionFinding,
+    PredictionLocalization,
     SyntheticPatient,
 )
 from cxr_poc.database.schemas import (
@@ -220,6 +221,10 @@ def record_model_prediction(
                 predicted_positive=finding.predicted_positive,
             )
             for finding in result.findings
+        ],
+        localizations=[
+            PredictionLocalization(**candidate.model_dump())
+            for candidate in result.localization_candidates
         ],
     )
     session.add(prediction)

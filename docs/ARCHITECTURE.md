@@ -11,8 +11,14 @@ patient-friendly output so each transition can fail closed.
 ```mermaid
 flowchart LR
     NIH[NIH ChestX-ray14] --> Manifest[Checksummed patient-level manifest]
-    Manifest --> Train[DenseNet-121 training and validation]
+    Manifest --> Train[1024 multi-label training and validation]
     Train --> Bundle[Complete checksummed model bundle]
+    Train --> Predictions[Immutable per-image predictions]
+    Predictions --> Evaluation[Calibration, bootstrap, subgroup, and external evaluation]
+
+    NIH --> Boxes[Supplied 8-label boxes]
+    Boxes --> Detector[1024 RetinaNet ResNet50-FPN]
+    Detector --> DetectionArtifacts[Checksummed detections and red-box overlay]
 
     Upload[Saved or uploaded X-ray] --> Inference[Local bundle verification and inference]
     Bundle --> Inference
@@ -26,17 +32,17 @@ flowchart LR
 
     Agent[Bounded draft agent] --> Tools[Three allow-listed read tools]
     Tools --> Workflow
-    Agent --> OpenRouter[OpenRouter via OpenAI Python SDK]
-    CLI --> Secrets[Hidden getpass runtime key]
-    Secrets --> OpenRouter
+    Agent --> Ollama[Loopback-only Ollama]
     Workflow --> Agent
+    Agent --> Chat[Isolated ephemeral professional chat]
 
     DB --> CLI
 ```
 
-The image pipeline and final model are independent of the LLM. Model
-probabilities are stored unchanged. Simulated-clinician corrections create new
-review records rather than changing the prediction.
+The classifier, supervised detector, evaluation suite, and language-model planes
+are independent. Detector outputs and research-chat prose are never workflow
+facts. Model probabilities are stored unchanged, and simulated-clinician
+corrections create new review records rather than changing a prediction.
 
 ## Persisted workflow
 
@@ -73,6 +79,21 @@ steps.
 - Does not assign severity or create clinical decisions.
 - Does not use the LLM.
 
+The 1024-pixel training track can build DenseNet-121, ConvNeXt-Tiny, Swin V2-T,
+or EfficientNet V2-S. Architecture, input size, label order, source-manifest
+checksum, thresholds, and weights are bound into the resulting artifacts. The
+currently shipped local bundle remains the earlier 224-pixel DenseNet baseline
+until a high-resolution run is completed and evaluated.
+
+### Supervised detector
+
+- Is loaded only when the operator supplies an explicit checksummed checkpoint.
+- Uses RetinaNet ResNet50-FPN at 1024×1024 for the eight NIH findings with
+  supplied box supervision.
+- Produces separate ignored JSON/provenance and red-overlay artifacts.
+- Cannot change classifier scores, reviews, approvals, or patient messages.
+- Is evaluated against a locked box cohort independently of the classifier.
+
 ### Simulated clinician
 
 - Chooses accept, edit, or reject.
@@ -86,13 +107,35 @@ steps.
 - May call only `get_case_context`, `get_model_predictions`, and
   `get_clinician_review`.
 - Starts with isolated context for each study.
-- Uses the real OpenRouter adapter by default; the deterministic mock is explicit
-  offline/test mode.
-- Authenticates an API key collected through `getpass` and retained only in the
-  current process.
+- Uses loopback-only Ollama by default; OpenRouter is optional and the
+  deterministic mock is explicit offline/test mode.
+- Requires no credential for Ollama. Optional OpenRouter authentication is
+  collected through `getpass` and retained only in the current process.
 - Uses Pydantic-generated strict tool/output schemas and a five-turn maximum.
 - Cannot save, approve, contact a patient, place an order, or write to the
   database directly.
+
+Every new persisted draft also carries an application-built grounded-claim
+ledger. Each case-specific claim identifies its evidence class, source record
+IDs, and source fields. The agent and workflow service independently rebuild the
+ledger from the validated records and require an exact match before persistence.
+Model-authored prose is advisory and cannot become a sourced claim.
+
+### Professional research chat
+
+- Is a distinct, explicit opt-in capability for local Ollama.
+- Requires the `PROFESSIONAL-SYNTHETIC-RESEARCH` operator assertion.
+- Receives only a detached copy of the validated draft and grounded claims.
+- Uses free-form text without a JSON schema, tools, workflow service, or database.
+- May discuss professional topics naturally, while its prompt requires clear
+  separation of record evidence, model output, clinician review, general
+  information, and unknowns.
+- Keeps history in memory and discards it by default.
+- Can only create an optional ignored research-transcript export; it cannot
+  write a workflow record, approve content, or create a patient message.
+
+See [PROFESSIONAL_RESEARCH_CHAT.md](PROFESSIONAL_RESEARCH_CHAT.md) for the full
+boundary and operator workflow.
 
 ### Command-line demonstration
 

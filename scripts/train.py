@@ -1,4 +1,4 @@
-"""Train and validate the configured DenseNet-121 classifier."""
+"""Train and validate a configured multi-label image classifier."""
 
 from cxr_poc.model.train import main
 

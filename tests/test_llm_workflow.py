@@ -316,6 +316,29 @@ def test_grounding_invalid_provider_output_writes_no_draft_or_tool_logs(
         assert session.scalar(select(func.count()).select_from(ToolExecutionLog)) == 0
 
 
+def test_model_cannot_replace_application_built_grounded_claims(
+    reviewed_case: tuple[Database, WorkflowService, str, str, str],
+) -> None:
+    database, service, study_id, _prediction_id, _review_id = reviewed_case
+
+    class ClaimTamperingProvider(DeterministicMockProvider):
+        def generate_clinical_draft(self, **kwargs: Any) -> ClinicalDraft:
+            draft = super().generate_clinical_draft(**kwargs)
+            invented = draft.grounded_claims[0].model_copy(
+                update={"text": "The patient definitely has an invented condition."}
+            )
+            return draft.model_copy(
+                update={"grounded_claims": (invented, *draft.grounded_claims[1:])}
+            )
+
+    with pytest.raises(AgentError, match="application-built source ledger"):
+        _draft_agent(service, ClaimTamperingProvider()).generate(study_id)
+
+    with database.session() as session:
+        assert session.scalar(select(func.count()).select_from(ClinicalDraftRecord)) == 0
+        assert session.scalar(select(func.count()).select_from(ToolExecutionLog)) == 0
+
+
 def test_clinical_action_provider_output_is_persisted_without_phrase_filtering(
     reviewed_case: tuple[Database, WorkflowService, str, str, str],
 ) -> None:
@@ -402,18 +425,20 @@ def test_llm_records_are_append_only(
         session.rollback()
 
 
-def test_llm_settings_default_to_mock_and_fail_closed(
+def test_llm_settings_default_to_local_ollama_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name in (
         "LLM_PROVIDER",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
         "OPENROUTER_API_KEY",
         "TAVILY_API_KEY",
         "ENABLE_WEB_SEARCH",
         "LLM_MAX_AGENT_TURNS",
     ):
         monkeypatch.delenv(name, raising=False)
-    assert LLMSettings.from_environment().provider == "mock"
+    assert LLMSettings.from_environment().provider == "ollama"
 
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("OPENROUTER_API_KEY", "environment-secret-must-be-ignored")

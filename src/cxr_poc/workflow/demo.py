@@ -44,6 +44,7 @@ from cxr_poc.llm.schemas import (
     WorkflowState,
 )
 from cxr_poc.model.inference import InferenceResult
+from cxr_poc.model.localization import BoundingBoxCandidate
 from cxr_poc.workflow.service import WorkflowError, WorkflowService
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -108,6 +109,7 @@ class PredictionSnapshot(BaseModel):
     runtime_device: str
     created_at_utc: datetime
     findings: tuple[FindingSnapshot, ...]
+    localization_candidates: tuple[BoundingBoxCandidate, ...] = ()
 
     @property
     def threshold_positive_labels(self) -> tuple[str, ...]:
@@ -461,6 +463,9 @@ class DemoService:
                 .options(
                     selectinload(ImagingStudy.patient),
                     selectinload(ImagingStudy.predictions).selectinload(ModelPrediction.findings),
+                    selectinload(ImagingStudy.predictions).selectinload(
+                        ModelPrediction.localizations
+                    ),
                     selectinload(ImagingStudy.predictions).selectinload(ModelPrediction.reviews),
                     selectinload(ImagingStudy.clinical_drafts).selectinload(
                         ClinicalDraftRecord.approval
@@ -532,6 +537,27 @@ class DemoService:
                             threshold_positive=finding.predicted_positive,
                         )
                         for finding in prediction.findings
+                    ),
+                    localization_candidates=tuple(
+                        BoundingBoxCandidate(
+                            label_index=item.label_index,
+                            label=item.label,
+                            classification_probability=item.classification_probability,
+                            classification_threshold=item.classification_threshold,
+                            x_min=item.x_min,
+                            y_min=item.y_min,
+                            x_max=item.x_max,
+                            y_max=item.y_max,
+                            image_width=item.image_width,
+                            image_height=item.image_height,
+                            heatmap_threshold=item.heatmap_threshold,
+                            feature_map_width=item.feature_map_width,
+                            feature_map_height=item.feature_map_height,
+                            method=item.method,
+                            validation_status=item.validation_status,
+                            coordinate_space=item.coordinate_space,
+                        )
+                        for item in prediction.localizations
                     ),
                 ),
                 review=self._review_snapshot(review),

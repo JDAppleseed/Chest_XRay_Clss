@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import pandas as pd
 import torch
@@ -19,6 +20,7 @@ from cxr_poc.data.manifest import SPLIT_NAMES, ManifestError, assert_patient_iso
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+CLASSIFICATION_PREPROCESSING_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,40 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: input_file.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def classification_preprocessing_contract(image_size: int) -> dict[str, Any]:
+    """Return the frozen inference-time image preprocessing contract."""
+
+    if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size < 1:
+        raise ValueError("Classification preprocessing image size must be positive.")
+    return {
+        "schema_version": CLASSIFICATION_PREPROCESSING_SCHEMA_VERSION,
+        "source_color_mode": "grayscale_l",
+        "resize": {
+            "height": image_size,
+            "width": image_size,
+            "interpolation": "bilinear",
+            "antialias": True,
+        },
+        "output_channels": 3,
+        "tensor_scale": "uint8_to_unit_float",
+        "normalization": {
+            "mean": list(IMAGENET_MEAN),
+            "standard_deviation": list(IMAGENET_STD),
+        },
+    }
+
+
+def classification_preprocessing_sha256(image_size: int) -> str:
+    """Content-address the frozen inference-time image preprocessing contract."""
+
+    payload = json.dumps(
+        classification_preprocessing_contract(image_size),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def load_manifest_contract(manifest_path: str | Path, labels: Sequence[str]) -> ManifestContract:
@@ -88,21 +124,56 @@ def load_manifest_contract(manifest_path: str | Path, labels: Sequence[str]) -> 
     )
 
 
-def build_image_transform(image_size: int) -> transforms.Compose:
-    """Create deterministic ImageNet preprocessing without laterality-changing flips."""
+def build_image_transform(
+    image_size: int,
+    *,
+    training: bool = False,
+    rotation_degrees: float = 0.0,
+    translate_fraction: float = 0.0,
+    scale_range: tuple[float, float] = (1.0, 1.0),
+    brightness: float = 0.0,
+    contrast: float = 0.0,
+) -> transforms.Compose:
+    """Create split-specific preprocessing without laterality-changing flips."""
 
-    return transforms.Compose(
-        [
-            transforms.Resize(
-                (image_size, image_size),
+    preprocessing = classification_preprocessing_contract(image_size)
+    resize = preprocessing["resize"]
+    normalization = preprocessing["normalization"]
+    operations: list[Any] = [
+        transforms.Resize(
+            (resize["height"], resize["width"]),
+            interpolation=InterpolationMode.BILINEAR,
+            antialias=resize["antialias"],
+        )
+    ]
+    if training and (rotation_degrees > 0 or translate_fraction > 0 or scale_range != (1.0, 1.0)):
+        operations.append(
+            transforms.RandomAffine(
+                degrees=rotation_degrees,
+                translate=(translate_fraction, translate_fraction),
+                scale=scale_range,
                 interpolation=InterpolationMode.BILINEAR,
-                antialias=True,
-            ),
-            transforms.Grayscale(num_output_channels=3),
+                fill=0,
+            )
+        )
+    if training and (brightness > 0 or contrast > 0):
+        operations.append(
+            transforms.ColorJitter(
+                brightness=brightness,
+                contrast=contrast,
+            )
+        )
+    operations.extend(
+        (
+            transforms.Grayscale(num_output_channels=preprocessing["output_channels"]),
             transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
+            transforms.Normalize(
+                mean=normalization["mean"],
+                std=normalization["standard_deviation"],
+            ),
+        )
     )
+    return transforms.Compose(operations)
 
 
 class ChestXrayManifestDataset(Dataset[dict[str, Any]]):
@@ -116,6 +187,8 @@ class ChestXrayManifestDataset(Dataset[dict[str, Any]]):
         split: str,
         labels: Sequence[str],
         image_size: int,
+        training: bool = False,
+        augmentation: dict[str, Any] | None = None,
     ) -> None:
         if split not in SPLIT_NAMES:
             raise ManifestError(f"Unknown dataset split: {split}")
@@ -128,13 +201,24 @@ class ChestXrayManifestDataset(Dataset[dict[str, Any]]):
             raise ManifestError(f"Image directory does not exist: {self.images_dir}")
         self.labels = tuple(labels)
         self.target_columns = [f"target_{label}" for label in labels]
-        self.transform = build_image_transform(image_size)
+        augmentation = augmentation or {}
+        self.transform = build_image_transform(
+            image_size,
+            training=training,
+            rotation_degrees=float(augmentation.get("rotation_degrees", 0.0)),
+            translate_fraction=float(augmentation.get("translate_fraction", 0.0)),
+            scale_range=tuple(augmentation.get("scale_range", (1.0, 1.0))),
+            brightness=float(augmentation.get("brightness", 0.0)),
+            contrast=float(augmentation.get("contrast", 0.0)),
+        )
 
         self.image_paths: list[Path] = []
         for relative_path in self.frame["image_rel_path"]:
             image_path = (self.images_dir / str(relative_path)).resolve()
             if not image_path.is_relative_to(self.images_dir):
-                raise ManifestError(f"Manifest image path escapes the configured image root: {relative_path}")
+                raise ManifestError(
+                    f"Manifest image path escapes the configured image root: {relative_path}"
+                )
             if not image_path.is_file():
                 raise ManifestError(f"Manifest image is unavailable: {image_path}")
             self.image_paths.append(image_path)

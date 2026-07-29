@@ -29,7 +29,7 @@ def collect_runtime_secrets(
 ) -> RuntimeSecrets:
     """Collect only secrets required by enabled application services."""
 
-    if llm_provider == "mock":
+    if llm_provider in {"mock", "ollama"}:
         return RuntimeSecrets()
     if llm_provider != "openrouter":
         raise RuntimeSecretError(f"Unsupported LLM provider: {llm_provider}")

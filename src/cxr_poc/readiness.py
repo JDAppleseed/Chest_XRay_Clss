@@ -38,6 +38,7 @@ REQUIRED_TABLES = {
     "imaging_studies",
     "model_predictions",
     "prediction_findings",
+    "prediction_localizations",
     "clinician_reviews",
     "llm_drafts",
     "llm_tool_logs",
@@ -268,7 +269,7 @@ class DemoReadinessAuditor:
             raise ReadinessError("Strictly loaded model version differs.")
         if loaded.bundle_manifest_sha256 != self._bundle_manifest_sha256:
             raise ReadinessError("Strictly loaded bundle-manifest checksum differs.")
-        return f"Strict DenseNet state load passed on requested device '{self.device}'."
+        return f"Strict classifier state load passed on requested device '{self.device}'."
 
     def _check_evaluation_contract(self) -> str:
         settings = self._require_settings()

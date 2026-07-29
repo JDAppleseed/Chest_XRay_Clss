@@ -90,6 +90,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "device": inference.device,
         "positive_labels": list(inference.positive_labels),
         "finding_count": len(inference.findings),
+        "localization_candidates": [
+            candidate.model_dump(mode="json") for candidate in inference.localization_candidates
+        ],
+        "localization_notice": (
+            "Bounding boxes are coarse weakly supervised CAM candidates, not "
+            "validated lesion detections."
+        ),
         "severity": "not_assessed",
         "severity_note": "Severity is not inferred; it requires simulated clinician entry.",
     }
