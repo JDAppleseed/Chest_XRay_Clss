@@ -2,28 +2,41 @@
 
 > **Educational proof of concept. Not for clinical use.**
 
-An end-to-end, safety-constrained applied AI system for NIH ChestX-ray14:
-checksum-verified DenseNet-121 multi-label inference, provenance-preserving
-synthetic patient workflows, append-only clinician review, schema-validated
-tool-using LLM drafting, and an enforced human approval gate before
-patient-friendly output.
+Local-first chest X-ray research system for NIH ChestX-ray14, combining
+patient-isolated, checksum-verified data pipelines with true-1024 multi-label
+training, class-imbalance-aware optimization, supervised RetinaNet/FPN
+localization, and content-addressed evaluation artifacts. The runtime supports
+Apple MPS and CUDA, while a separate loopback-only Ollama plane provides
+source-linked drafting and free-form professional research discussion without
+granting the model database or workflow authority.
 
-The project demonstrates reproducible model provenance, patient-isolated dataset
-handling, strict bundle-integrity checks, structured persistence, and fail-closed
-workflow transitions in a single local CLI. It is not a medical device and must
-not be used for diagnosis, treatment, triage, or real patient care. Only
-synthetic patient information belongs in the demo.
+The project demonstrates reproducible model provenance, strict bundle-integrity
+checks, comprehensive discrimination/calibration/subgroup analysis, append-only
+synthetic review, and fail-closed human approval in one local system. It is not
+a medical device and must not be used for diagnosis, treatment, triage, or real
+patient care. Only synthetic patient information belongs in the demo.
 
 ## What the demo shows
 
 - Verified local inference across 14 ChestX-ray14 labels
+- Configurable 1024×1024 training with DenseNet-121, ConvNeXt-Tiny, Swin V2-T,
+  or EfficientNet V2-S backbones
+- Asymmetric or capped weighted loss, conservative augmentation, differential
+  learning rates, gradient accumulation, early stopping, and macro-AUPRC model
+  selection
 - Synthetic patient and study records stored in SQLite
 - Append-only simulated clinician review with manually entered severity
 - Structured LLM drafting from a small, allow-listed set of records
+- Application-built, source-linked claim ledgers for persisted evidence
+- Optional free-form local professional research chat, ephemeral by default
 - A hard approval gate before patient-friendly text can be generated
 - Coarse class-activation bounding-box candidates for threshold-positive labels
-- Paired original and derived red-box overlay images for visual review
-- Expanded per-label, micro, sample-level, ranking, and calibration metrics
+- Optional 1024×1024 RetinaNet ResNet50-FPN localization trained only on the
+  eight NIH findings with supplied boxes
+- Preservation of the untouched original plus separate CAM overlays when
+  candidates exist and supervised overlays when an explicit checkpoint is used
+- Immutable per-image predictions, patient-cluster bootstrap intervals,
+  calibration, subgroup analysis, and external-dataset preparation adapters
 
 Model scores are unconfirmed outputs, not diagnoses. Severity is never inferred
 from model confidence.
@@ -34,9 +47,13 @@ from model confidence.
 - A local model bundle at `artifacts/model_bundle/`
 - A local ChestX-ray14 demo manifest and images under `data/`
 
-The model bundle, radiographs, generated databases, and credentials are not
-included in this public repository. See [data/README.md](data/README.md) and
+The model bundle, detector checkpoint, radiographs, generated databases,
+evaluation outputs, and credentials are not included in this public repository.
+See [data/README.md](data/README.md) and
 [artifacts/README.md](artifacts/README.md) for the expected local layout.
+Supervised localization training additionally requires the complete 1024×1024
+NIH PNG collection, `BBox_List_2017.csv`, and the verified classification
+split. Detector inference requires a trained checkpoint and its SHA-256 sidecar.
 
 ## Quick start
 
@@ -76,8 +93,31 @@ OpenRouter remains optional. Set `LLM_PROVIDER=openrouter`; the CLI then request
 the API key through a hidden prompt and keeps it only in process memory.
 
 On Apple Silicon, `device: auto` selects PyTorch MPS for Metal-accelerated
-DenseNet inference. This keeps the existing checksummed PyTorch model bundle
-intact and avoids a second model conversion path.
+inference. The high-resolution local profiles use MPS directly, so no MLX model
+conversion or duplicate checkpoint format is required.
+
+## Research tracks
+
+The repository includes two independently evaluable model tracks:
+
+```bash
+# Four-backbone, 14-label classifier at a retained 1024×1024 input
+python scripts/train.py \
+  --config configs/highres_local.yaml \
+  --run-name highres-local-v1
+
+# Eight-label RetinaNet detector using only supplied NIH box annotations
+python scripts/build_localization_manifest.py \
+  --config configs/localization_1024.yaml
+python scripts/train_bbox_detector.py \
+  --config configs/localization_1024.yaml
+```
+
+Training code, evaluation code, and a runnable configuration do not imply that a
+new model is accurate. Report results only from a completed, checksummed
+validation/test artifact. The public repository currently documents the older
+224-pixel DenseNet baseline separately from the unreported 1024-pixel research
+runs.
 
 ## Verify the project
 
@@ -90,8 +130,14 @@ pytest
 For a complete guided walkthrough, see
 [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md). Important safety and interpretation
 limits are documented in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
-The local-system architecture and next implementation gates are documented in
+The local-system architecture and remaining validation gates are documented in
 [docs/LOCAL_SYSTEM.md](docs/LOCAL_SYSTEM.md).
+The metric and artifact contract is documented in
+[docs/RESEARCH_EVALUATION.md](docs/RESEARCH_EVALUATION.md), and the trained-box
+track in
+[docs/SUPERVISED_LOCALIZATION.md](docs/SUPERVISED_LOCALIZATION.md).
+The evidence/chat separation and professional operator workflow are documented
+in [docs/PROFESSIONAL_RESEARCH_CHAT.md](docs/PROFESSIONAL_RESEARCH_CHAT.md).
 
 ## Repository layout
 

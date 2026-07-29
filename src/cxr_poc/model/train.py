@@ -1,4 +1,4 @@
-"""Single-device DenseNet-121 training with validation-only model selection."""
+"""Single-device high-resolution classifier training with validation-only selection."""
 
 from __future__ import annotations
 
@@ -27,17 +27,36 @@ import torchvision
 import yaml
 from torch import nn
 from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-from cxr_poc.data.dataset import ChestXrayManifestDataset, load_manifest_contract
+from cxr_poc.data.dataset import (
+    ChestXrayManifestDataset,
+    classification_preprocessing_contract,
+    classification_preprocessing_sha256,
+    load_manifest_contract,
+)
 from cxr_poc.data.manifest import ManifestError, load_manifest_settings
+from cxr_poc.evaluation.artifacts import (
+    prediction_frame_from_arrays,
+    write_prediction_artifact,
+)
+from cxr_poc.model.losses import build_multilabel_loss, capped_positive_weights
 from cxr_poc.model.metrics import calculate_multilabel_metrics
-from cxr_poc.model.network import build_densenet121
+from cxr_poc.model.network import (
+    SUPPORTED_ARCHITECTURES,
+    build_classifier,
+    build_densenet121,
+    classifier_head,
+)
 
 
 class TrainingError(RuntimeError):
     """Raised when training cannot satisfy its configured contract."""
+
+
+TRAINING_CHECKPOINT_SCHEMA_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -53,16 +72,33 @@ class TrainingSettings:
     manifest_path: Path
     artifacts_dir: Path
     model_version: str
+    architecture: str
     image_size: int
     imagenet_pretrained: bool
     freeze_backbone: bool
+    dropout: float
+    augmentation: dict[str, Any]
     epochs: int
     batch_size: int
+    gradient_accumulation_steps: int
     num_workers: int
     requested_device: str
     learning_rate: float
+    backbone_learning_rate: float
     weight_decay: float
+    loss_name: str
+    positive_weight_exponent: float
+    positive_weight_cap: float
+    asymmetric_gamma_negative: float
+    asymmetric_gamma_positive: float
+    asymmetric_clip: float
     mixed_precision_on_cuda: bool
+    mixed_precision_on_mps: bool
+    mixed_precision_dtype: str
+    checkpoint_metric: str
+    scheduler_patience: int
+    scheduler_factor: float
+    scheduler_min_learning_rate: float
     early_stopping_patience: int
     default_threshold: float
     resume_from_checkpoint: Path | None
@@ -80,6 +116,8 @@ class TrainingOutputs:
     thresholds: Path
     best_epoch: int
     best_validation_loss: float
+    checkpoint_metric: str
+    best_selection_score: float
     device: str
 
 
@@ -124,6 +162,29 @@ def _require_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _bounded_float(
+    value: Any,
+    name: str,
+    *,
+    minimum: float,
+    maximum: float,
+    minimum_inclusive: bool = True,
+    maximum_inclusive: bool = True,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TrainingError(f"Configuration value '{name}' must be numeric.")
+    normalized = float(value)
+    below = normalized < minimum if minimum_inclusive else normalized <= minimum
+    above = normalized > maximum if maximum_inclusive else normalized >= maximum
+    if below or above:
+        left = "[" if minimum_inclusive else "("
+        right = "]" if maximum_inclusive else ")"
+        raise TrainingError(
+            f"Configuration value '{name}' must be in {left}{minimum}, {maximum}{right}."
+        )
+    return normalized
+
+
 def load_training_settings(config_path: str | Path) -> TrainingSettings:
     """Load and fail closed on unsupported training configuration."""
 
@@ -137,10 +198,14 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
     training = _require_mapping(config.get("training"), "training")
     augmentation = _require_mapping(config.get("augmentation"), "augmentation")
 
-    if model.get("architecture") != "densenet121":
-        raise TrainingError("Only the configured DenseNet-121 architecture is supported.")
-    if training.get("loss") != "bce_with_logits":
-        raise TrainingError("Only BCEWithLogitsLoss is supported.")
+    architecture = model.get("architecture")
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise TrainingError(
+            f"Model architecture must be one of: {', '.join(SUPPORTED_ARCHITECTURES)}."
+        )
+    loss_name = training.get("loss")
+    if loss_name not in {"bce_with_logits", "weighted_bce", "asymmetric"}:
+        raise TrainingError("Training loss must be bce_with_logits, weighted_bce, or asymmetric.")
     if training.get("optimizer") != "adamw":
         raise TrainingError("Only AdamW is supported.")
     if augmentation.get("horizontal_flip") is not False:
@@ -149,6 +214,44 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
         raise TrainingError("Grayscale-to-three-channel conversion must remain enabled.")
     if training.get("validation_checkpointing") is not True:
         raise TrainingError("Validation checkpointing must remain enabled.")
+    scale_range = augmentation.get("scale_range", [1.0, 1.0])
+    if (
+        not isinstance(scale_range, list)
+        or len(scale_range) != 2
+        or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) for value in scale_range
+        )
+        or not 0 < float(scale_range[0]) <= float(scale_range[1])
+    ):
+        raise TrainingError("augmentation.scale_range must contain two positive ordered values.")
+    normalized_augmentation = {
+        "horizontal_flip": False,
+        "rotation_degrees": _bounded_float(
+            augmentation.get("rotation_degrees", 0.0),
+            "augmentation.rotation_degrees",
+            minimum=0,
+            maximum=10,
+        ),
+        "translate_fraction": _bounded_float(
+            augmentation.get("translate_fraction", 0.0),
+            "augmentation.translate_fraction",
+            minimum=0,
+            maximum=0.05,
+        ),
+        "scale_range": [float(scale_range[0]), float(scale_range[1])],
+        "brightness": _bounded_float(
+            augmentation.get("brightness", 0.0),
+            "augmentation.brightness",
+            minimum=0,
+            maximum=0.2,
+        ),
+        "contrast": _bounded_float(
+            augmentation.get("contrast", 0.0),
+            "augmentation.contrast",
+            minimum=0,
+            maximum=0.2,
+        ),
+    }
 
     project_root = manifest_settings.config_path.parent.parent
     configured_artifacts = Path(str(paths.get("artifacts_dir", ""))).expanduser()
@@ -158,6 +261,7 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
         configured_artifacts = project_root / configured_artifacts
 
     learning_rate = training.get("learning_rate")
+    backbone_learning_rate = training.get("backbone_learning_rate", learning_rate)
     weight_decay = training.get("weight_decay")
     default_threshold = training.get("default_threshold")
     if (
@@ -166,6 +270,14 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
         or learning_rate <= 0
     ):
         raise TrainingError("Configuration value 'training.learning_rate' must be positive.")
+    if (
+        isinstance(backbone_learning_rate, bool)
+        or not isinstance(backbone_learning_rate, (int, float))
+        or backbone_learning_rate <= 0
+    ):
+        raise TrainingError(
+            "Configuration value 'training.backbone_learning_rate' must be positive."
+        )
     if (
         isinstance(weight_decay, bool)
         or not isinstance(weight_decay, (int, float))
@@ -184,6 +296,12 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
         raise TrainingError(
             "Configuration value 'training.device' must be auto, cpu, mps, or cuda."
         )
+    mixed_precision_dtype = training.get("mixed_precision_dtype", "float16")
+    if mixed_precision_dtype not in {"float16", "bfloat16"}:
+        raise TrainingError("training.mixed_precision_dtype must be float16 or bfloat16.")
+    checkpoint_metric = training.get("checkpoint_metric", "validation_loss")
+    if checkpoint_metric not in {"validation_loss", "macro_auprc"}:
+        raise TrainingError("training.checkpoint_metric must be validation_loss or macro_auprc.")
 
     model_version = model.get("version")
     if not isinstance(model_version, str) or not model_version.strip():
@@ -206,19 +324,91 @@ def load_training_settings(config_path: str | Path) -> TrainingSettings:
         manifest_path=manifest_path,
         artifacts_dir=configured_artifacts.resolve(),
         model_version=model_version.strip(),
+        architecture=str(architecture),
         image_size=_positive_int(model.get("image_size"), "model.image_size"),
         imagenet_pretrained=_require_bool(
             model.get("imagenet_pretrained"), "model.imagenet_pretrained"
         ),
         freeze_backbone=_require_bool(model.get("freeze_backbone"), "model.freeze_backbone"),
+        dropout=_bounded_float(
+            model.get("dropout", 0.0),
+            "model.dropout",
+            minimum=0,
+            maximum=0.8,
+            maximum_inclusive=False,
+        ),
+        augmentation=normalized_augmentation,
         epochs=_positive_int(training.get("epochs"), "training.epochs"),
         batch_size=_positive_int(training.get("batch_size"), "training.batch_size"),
+        gradient_accumulation_steps=_positive_int(
+            training.get("gradient_accumulation_steps", 1),
+            "training.gradient_accumulation_steps",
+        ),
         num_workers=_nonnegative_int(training.get("num_workers", 0), "training.num_workers"),
         requested_device=requested_device,
         learning_rate=float(learning_rate),
+        backbone_learning_rate=float(backbone_learning_rate),
         weight_decay=float(weight_decay),
+        loss_name=str(loss_name),
+        positive_weight_exponent=_bounded_float(
+            training.get("positive_weight_exponent", 0.5),
+            "training.positive_weight_exponent",
+            minimum=0,
+            maximum=1,
+            minimum_inclusive=False,
+        ),
+        positive_weight_cap=_bounded_float(
+            training.get("positive_weight_cap", 20.0),
+            "training.positive_weight_cap",
+            minimum=1,
+            maximum=100,
+        ),
+        asymmetric_gamma_negative=_bounded_float(
+            training.get("asymmetric_gamma_negative", 4.0),
+            "training.asymmetric_gamma_negative",
+            minimum=0,
+            maximum=10,
+        ),
+        asymmetric_gamma_positive=_bounded_float(
+            training.get("asymmetric_gamma_positive", 1.0),
+            "training.asymmetric_gamma_positive",
+            minimum=0,
+            maximum=10,
+        ),
+        asymmetric_clip=_bounded_float(
+            training.get("asymmetric_clip", 0.05),
+            "training.asymmetric_clip",
+            minimum=0,
+            maximum=1,
+            maximum_inclusive=False,
+        ),
         mixed_precision_on_cuda=_require_bool(
             training.get("mixed_precision_on_cuda"), "training.mixed_precision_on_cuda"
+        ),
+        mixed_precision_on_mps=_require_bool(
+            training.get("mixed_precision_on_mps", False),
+            "training.mixed_precision_on_mps",
+        ),
+        mixed_precision_dtype=str(mixed_precision_dtype),
+        checkpoint_metric=str(checkpoint_metric),
+        scheduler_patience=_nonnegative_int(
+            training.get("scheduler_patience", 1),
+            "training.scheduler_patience",
+        ),
+        scheduler_factor=_bounded_float(
+            training.get("scheduler_factor", 0.5),
+            "training.scheduler_factor",
+            minimum=0,
+            maximum=1,
+            minimum_inclusive=False,
+            maximum_inclusive=False,
+        ),
+        scheduler_min_learning_rate=_bounded_float(
+            training.get("scheduler_min_learning_rate", 1e-7),
+            "training.scheduler_min_learning_rate",
+            minimum=0,
+            maximum=1,
+            minimum_inclusive=False,
         ),
         early_stopping_patience=_positive_int(
             training.get("early_stopping_patience"), "training.early_stopping_patience"
@@ -274,10 +464,28 @@ def resolve_device(requested: str) -> torch.device:
     return torch.device(requested)
 
 
-def _autocast_context(device: torch.device, enabled: bool):
+def _autocast_context(
+    device: torch.device,
+    enabled: bool,
+    dtype: torch.dtype = torch.float16,
+):
     if not enabled:
         return nullcontext()
-    return torch.autocast(device_type=device.type, dtype=torch.float16)
+    return torch.autocast(device_type=device.type, dtype=dtype)
+
+
+def _optimizer_step(
+    optimizer: AdamW,
+    scaler: torch.amp.GradScaler,
+    *,
+    use_gradient_scaler: bool,
+) -> None:
+    if use_gradient_scaler:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
 
 
 def _train_epoch(
@@ -288,28 +496,48 @@ def _train_epoch(
     device: torch.device,
     *,
     use_mixed_precision: bool,
+    mixed_precision_dtype: torch.dtype = torch.float16,
+    gradient_accumulation_steps: int = 1,
+    use_gradient_scaler: bool | None = None,
     scaler: torch.amp.GradScaler,
     max_batches: int | None,
 ) -> float:
+    if gradient_accumulation_steps < 1:
+        raise TrainingError("Gradient accumulation steps must be positive.")
+    if use_gradient_scaler is None:
+        use_gradient_scaler = use_mixed_precision
     model.train()
     total_loss = 0.0
     sample_count = 0
+    available_batches = len(loader)
+    planned_batches = min(available_batches, max_batches or available_batches)
+    optimizer.zero_grad(set_to_none=True)
     for batch_index, batch in enumerate(loader):
         if max_batches is not None and batch_index >= max_batches:
             break
         images = batch["image"].to(device)
         targets = batch["target"].to(device)
-        optimizer.zero_grad(set_to_none=True)
-        with _autocast_context(device, use_mixed_precision):
+        group_start = (batch_index // gradient_accumulation_steps) * gradient_accumulation_steps
+        group_size = min(
+            gradient_accumulation_steps,
+            planned_batches - group_start,
+        )
+        with _autocast_context(device, use_mixed_precision, mixed_precision_dtype):
             logits = model(images)
             loss = criterion(logits, targets)
-        if use_mixed_precision:
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
+            backward_loss = loss / group_size
+        if use_gradient_scaler:
+            scaler.scale(backward_loss).backward()
         else:
-            loss.backward()
-            optimizer.step()
+            backward_loss.backward()
+        if (batch_index + 1) % gradient_accumulation_steps == 0 or (
+            batch_index + 1 == planned_batches
+        ):
+            _optimizer_step(
+                optimizer,
+                scaler,
+                use_gradient_scaler=use_gradient_scaler,
+            )
         batch_size = len(images)
         total_loss += float(loss.detach().cpu()) * batch_size
         sample_count += batch_size
@@ -324,29 +552,44 @@ def _validate(
     criterion: nn.Module,
     device: torch.device,
     *,
+    use_mixed_precision: bool = False,
+    mixed_precision_dtype: torch.dtype = torch.float16,
     max_batches: int | None,
-) -> tuple[float, np.ndarray, np.ndarray]:
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     model.eval()
     total_loss = 0.0
     sample_count = 0
     targets: list[np.ndarray] = []
     probabilities: list[np.ndarray] = []
+    patient_ids: list[str] = []
+    image_filenames: list[str] = []
     with torch.no_grad():
         for batch_index, batch in enumerate(loader):
             if max_batches is not None and batch_index >= max_batches:
                 break
             images = batch["image"].to(device)
             batch_targets = batch["target"].to(device)
-            logits = model(images)
-            loss = criterion(logits, batch_targets)
+            with _autocast_context(device, use_mixed_precision, mixed_precision_dtype):
+                logits = model(images)
+                loss = criterion(logits, batch_targets)
             batch_size = len(images)
             total_loss += float(loss.detach().cpu()) * batch_size
             sample_count += batch_size
             targets.append(batch_targets.detach().cpu().numpy())
-            probabilities.append(torch.sigmoid(logits).detach().cpu().numpy())
+            probabilities.append(
+                torch.sigmoid(logits).detach().to(dtype=torch.float32).cpu().numpy()
+            )
+            patient_ids.extend(str(value) for value in batch["patient_id"])
+            image_filenames.extend(str(value) for value in batch["image_filename"])
     if not sample_count:
         raise TrainingError("No validation samples were processed.")
-    return total_loss / sample_count, np.concatenate(targets), np.concatenate(probabilities)
+    return (
+        total_loss / sample_count,
+        np.concatenate(targets),
+        np.concatenate(probabilities),
+        np.asarray(patient_ids, dtype=str),
+        np.asarray(image_filenames, dtype=str),
+    )
 
 
 def _json_write(path: Path, value: Any) -> None:
@@ -356,21 +599,46 @@ def _json_write(path: Path, value: Any) -> None:
     )
 
 
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _training_contract_sha256(settings: TrainingSettings) -> str:
     contract = {
+        "architecture": settings.architecture,
+        "asymmetric_clip": settings.asymmetric_clip,
+        "asymmetric_gamma_negative": settings.asymmetric_gamma_negative,
+        "asymmetric_gamma_positive": settings.asymmetric_gamma_positive,
+        "augmentation": settings.augmentation,
+        "backbone_learning_rate": settings.backbone_learning_rate,
         "batch_size": settings.batch_size,
+        "checkpoint_metric": settings.checkpoint_metric,
         "default_threshold": settings.default_threshold,
+        "dropout": settings.dropout,
         "early_stopping_patience": settings.early_stopping_patience,
         "epochs": settings.epochs,
         "freeze_backbone": settings.freeze_backbone,
+        "gradient_accumulation_steps": settings.gradient_accumulation_steps,
         "image_size": settings.image_size,
         "imagenet_pretrained": settings.imagenet_pretrained,
         "labels": settings.labels,
         "learning_rate": settings.learning_rate,
+        "loss_name": settings.loss_name,
         "max_train_batches": settings.max_train_batches,
         "max_validation_batches": settings.max_validation_batches,
         "mixed_precision_on_cuda": settings.mixed_precision_on_cuda,
+        "mixed_precision_on_mps": settings.mixed_precision_on_mps,
+        "mixed_precision_dtype": settings.mixed_precision_dtype,
         "model_version": settings.model_version,
+        "positive_weight_cap": settings.positive_weight_cap,
+        "positive_weight_exponent": settings.positive_weight_exponent,
+        "scheduler_factor": settings.scheduler_factor,
+        "scheduler_min_learning_rate": settings.scheduler_min_learning_rate,
+        "scheduler_patience": settings.scheduler_patience,
         "seed": settings.seed,
         "weight_decay": settings.weight_decay,
     }
@@ -380,6 +648,134 @@ def _training_contract_sha256(settings: TrainingSettings) -> str:
 
 def _cpu_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return {name: value.detach().cpu() for name, value in model.state_dict().items()}
+
+
+def _build_training_classifier(settings: TrainingSettings) -> nn.Module:
+    """Build the configured model while preserving legacy DenseNet test hooks."""
+
+    if settings.architecture == "densenet121" and settings.dropout == 0:
+        return build_densenet121(
+            len(settings.labels),
+            imagenet_pretrained=settings.imagenet_pretrained,
+            freeze_backbone=settings.freeze_backbone,
+        )
+    return build_classifier(
+        settings.architecture,
+        len(settings.labels),
+        imagenet_pretrained=settings.imagenet_pretrained,
+        freeze_backbone=settings.freeze_backbone,
+        dropout=settings.dropout,
+    )
+
+
+def _optimizer_parameter_groups(
+    model: nn.Module,
+    settings: TrainingSettings,
+) -> list[dict[str, Any]]:
+    """Use a lower learning rate for pretrained features than for the prediction head."""
+
+    try:
+        head_parameters = [
+            parameter
+            for parameter in classifier_head(model, settings.architecture).parameters()
+            if parameter.requires_grad
+        ]
+        head_parameter_ids = {id(parameter) for parameter in head_parameters}
+        backbone_parameters = [
+            parameter
+            for parameter in model.parameters()
+            if parameter.requires_grad and id(parameter) not in head_parameter_ids
+        ]
+    except (AttributeError, ValueError):
+        # Supports small injected networks used by smoke tests and downstream integrations.
+        return [
+            {
+                "params": [
+                    parameter for parameter in model.parameters() if parameter.requires_grad
+                ],
+                "lr": settings.learning_rate,
+                "name": "model",
+            }
+        ]
+
+    groups: list[dict[str, Any]] = []
+    if backbone_parameters:
+        groups.append(
+            {
+                "params": backbone_parameters,
+                "lr": settings.backbone_learning_rate,
+                "name": "backbone",
+            }
+        )
+    if head_parameters:
+        groups.append(
+            {
+                "params": head_parameters,
+                "lr": settings.learning_rate,
+                "name": "head",
+            }
+        )
+    if not groups:
+        raise TrainingError("The configured model has no trainable parameters.")
+    return groups
+
+
+def _train_positive_counts(
+    contract_frame: pd.DataFrame,
+    labels: Sequence[str],
+) -> list[int]:
+    train_frame = contract_frame[contract_frame["split"] == "train"]
+    return [int(train_frame[f"target_{label}"].sum()) for label in labels]
+
+
+def _build_configured_loss(
+    settings: TrainingSettings,
+    contract_frame: pd.DataFrame,
+    device: torch.device,
+) -> nn.Module:
+    """Build the exact configured optimization loss from train-only statistics."""
+
+    positive_weights = None
+    if settings.loss_name == "weighted_bce":
+        positive_weights = capped_positive_weights(
+            sample_count=int((contract_frame["split"] == "train").sum()),
+            positive_counts=_train_positive_counts(contract_frame, settings.labels),
+            exponent=settings.positive_weight_exponent,
+            cap=settings.positive_weight_cap,
+        ).to(device)
+    return build_multilabel_loss(
+        settings.loss_name,
+        positive_weights=positive_weights,
+        asymmetric_gamma_negative=settings.asymmetric_gamma_negative,
+        asymmetric_gamma_positive=settings.asymmetric_gamma_positive,
+        asymmetric_clip=settings.asymmetric_clip,
+    )
+
+
+def _device_memory_metrics(device: torch.device) -> dict[str, float]:
+    """Return available accelerator-memory telemetry in MiB."""
+
+    divisor = 1024**2
+    if device.type == "mps":
+        return {
+            "mps_current_allocated_mib": float(torch.mps.current_allocated_memory() / divisor),
+            "mps_driver_allocated_mib": float(torch.mps.driver_allocated_memory() / divisor),
+            "mps_recommended_max_mib": float(torch.mps.recommended_max_memory() / divisor),
+        }
+    if device.type == "cuda":
+        return {
+            "cuda_allocated_mib": float(torch.cuda.memory_allocated(device) / divisor),
+            "cuda_reserved_mib": float(torch.cuda.memory_reserved(device) / divisor),
+            "cuda_peak_allocated_mib": float(torch.cuda.max_memory_allocated(device) / divisor),
+        }
+    return {}
+
+
+def _synchronize_device(device: torch.device) -> None:
+    if device.type == "mps":
+        torch.mps.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 def _environment_text(device: torch.device) -> str:
@@ -463,6 +859,8 @@ def train_from_config(
         split="train",
         labels=settings.labels,
         image_size=settings.image_size,
+        training=True,
+        augmentation=settings.augmentation,
     )
     validation_dataset = ChestXrayManifestDataset(
         contract,
@@ -486,20 +884,36 @@ def train_from_config(
     )
     validation_loader = DataLoader(validation_dataset, shuffle=False, **loader_options)
 
-    model = build_densenet121(
-        len(settings.labels),
-        imagenet_pretrained=settings.imagenet_pretrained,
-        freeze_backbone=settings.freeze_backbone,
-    ).to(device)
-    criterion = nn.BCEWithLogitsLoss()
+    model = _build_training_classifier(settings).to(device)
+    criterion = _build_configured_loss(settings, contract.frame, device)
     optimizer = AdamW(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
-        lr=settings.learning_rate,
+        _optimizer_parameter_groups(model, settings),
         weight_decay=settings.weight_decay,
     )
-    use_mixed_precision = settings.mixed_precision_on_cuda and device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_mixed_precision)
+    use_mixed_precision = (
+        settings.mixed_precision_on_cuda
+        if device.type == "cuda"
+        else settings.mixed_precision_on_mps
+        if device.type == "mps"
+        else False
+    )
+    mixed_precision_dtype = (
+        torch.float16 if settings.mixed_precision_dtype == "float16" else torch.bfloat16
+    )
+    use_gradient_scaler = use_mixed_precision and mixed_precision_dtype == torch.float16
+    scaler = torch.amp.GradScaler(device.type, enabled=use_gradient_scaler)
+    scheduler_mode = "min" if settings.checkpoint_metric == "validation_loss" else "max"
+    scheduler = ReduceLROnPlateau(
+        optimizer,
+        mode=scheduler_mode,
+        factor=settings.scheduler_factor,
+        patience=settings.scheduler_patience,
+        min_lr=settings.scheduler_min_learning_rate,
+    )
     training_contract_sha256 = _training_contract_sha256(settings)
+    config_sha256 = _sha256_path(settings.config_path)
+    preprocessing_contract = classification_preprocessing_contract(settings.image_size)
+    preprocessing_contract_sha256 = classification_preprocessing_sha256(settings.image_size)
 
     best_checkpoint_path = run_dir / "best_model.pt"
     validation_metrics_path = run_dir / "validation_metrics.json"
@@ -508,11 +922,16 @@ def train_from_config(
     start_epoch = 1
     history: list[dict[str, Any]] = []
     best_validation_loss = float("inf")
+    best_selection_score = (
+        float("inf") if settings.checkpoint_metric == "validation_loss" else float("-inf")
+    )
     best_epoch = 0
     epochs_without_improvement = 0
 
     if resume_path is None:
         shutil.copy2(settings.config_path, run_dir / "config.yaml")
+        if _sha256_path(run_dir / "config.yaml") != config_sha256:
+            raise TrainingError("Frozen run config.yaml differs from the loaded configuration.")
         _json_write(run_dir / "labels.json", list(settings.labels))
         (run_dir / "environment.txt").write_text(_environment_text(device), encoding="utf-8")
         _json_write(
@@ -522,6 +941,10 @@ def train_from_config(
                 "manifest_sha256": contract.sha256,
                 "source_metadata_sha256": contract.metadata.get("source_metadata_sha256"),
                 "data_settings_sha256": contract.metadata.get("data_settings_sha256"),
+                "config_sha256": config_sha256,
+                "training_contract_sha256": training_contract_sha256,
+                "preprocessing_contract": preprocessing_contract,
+                "preprocessing_contract_sha256": preprocessing_contract_sha256,
                 "label_order": list(settings.labels),
                 "split_summary": contract.metadata.get("split_summary"),
                 "test_split_evaluated": False,
@@ -530,12 +953,14 @@ def train_from_config(
     else:
         checkpoint = torch.load(resume_path, map_location="cpu", weights_only=True)
         expected_values = {
-            "checkpoint_schema_version": 2,
+            "checkpoint_schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
             "model_version": settings.model_version,
-            "architecture": "densenet121",
+            "architecture": settings.architecture,
             "labels": list(settings.labels),
             "manifest_sha256": contract.sha256,
             "training_contract_sha256": training_contract_sha256,
+            "config_sha256": config_sha256,
+            "preprocessing_contract_sha256": preprocessing_contract_sha256,
         }
         mismatches = [
             key for key, expected in expected_values.items() if checkpoint.get(key) != expected
@@ -553,6 +978,8 @@ def train_from_config(
         ):
             if not required_path.is_file():
                 raise TrainingError(f"Resumed run is missing required artifact: {required_path}")
+        if _sha256_path(run_dir / "config.yaml") != config_sha256:
+            raise TrainingError("Resume configuration differs from the run's frozen config.yaml.")
 
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -561,6 +988,7 @@ def train_from_config(
                 if isinstance(value, torch.Tensor):
                     optimizer_state[key] = value.to(device)
         scaler.load_state_dict(checkpoint.get("scaler_state_dict", {}))
+        scheduler.load_state_dict(checkpoint.get("scheduler_state_dict", {}))
         torch.set_rng_state(checkpoint["torch_rng_state"])
         loader_generator.set_state(checkpoint["loader_generator_state"])
         if device.type == "cuda" and checkpoint.get("cuda_rng_state_all"):
@@ -568,6 +996,7 @@ def train_from_config(
 
         start_epoch = int(checkpoint["epoch"]) + 1
         best_validation_loss = float(checkpoint["best_validation_loss"])
+        best_selection_score = float(checkpoint.get("best_selection_score", best_validation_loss))
         best_epoch = int(checkpoint["best_epoch"])
         epochs_without_improvement = int(checkpoint["epochs_without_improvement"])
         history = pd.read_csv(history_path).to_dict(orient="records")
@@ -589,6 +1018,8 @@ def train_from_config(
     )
     try:
         for epoch in range(start_epoch, settings.epochs + 1):
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
             epoch_start = time.perf_counter()
             train_loss = _train_epoch(
                 model,
@@ -597,14 +1028,25 @@ def train_from_config(
                 optimizer,
                 device,
                 use_mixed_precision=use_mixed_precision,
+                mixed_precision_dtype=mixed_precision_dtype,
+                gradient_accumulation_steps=settings.gradient_accumulation_steps,
+                use_gradient_scaler=use_gradient_scaler,
                 scaler=scaler,
                 max_batches=settings.max_train_batches,
             )
-            validation_loss, targets, probabilities = _validate(
+            (
+                validation_loss,
+                targets,
+                probabilities,
+                _patient_ids,
+                _image_filenames,
+            ) = _validate(
                 model,
                 validation_loader,
                 criterion,
                 device,
+                use_mixed_precision=use_mixed_precision,
+                mixed_precision_dtype=mixed_precision_dtype,
                 max_batches=settings.max_validation_batches,
             )
             metrics, thresholds = calculate_multilabel_metrics(
@@ -613,37 +1055,78 @@ def train_from_config(
                 settings.labels,
                 default_threshold=settings.default_threshold,
             )
+            validation_comparison_loss = metrics["macro"]["log_loss"]
+            if validation_comparison_loss is None:
+                raise TrainingError("Validation comparison loss is unexpectedly undefined.")
+            macro_auprc = metrics["macro"]["auprc"]
+            if settings.checkpoint_metric == "macro_auprc":
+                if macro_auprc is None:
+                    raise TrainingError(
+                        "Macro AUPRC is undefined on validation; every run selected by "
+                        "macro AUPRC needs validation support for at least one positive label."
+                    )
+                selection_score = float(macro_auprc)
+                improved = selection_score > best_selection_score
+            else:
+                selection_score = validation_loss
+                improved = selection_score < best_selection_score
+            scheduler.step(selection_score)
+            _synchronize_device(device)
             duration_seconds = time.perf_counter() - epoch_start
             epoch_record = {
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
+                "validation_loss_name": settings.loss_name,
+                "validation_comparison_loss": validation_comparison_loss,
+                "validation_comparison_loss_name": "mean_binary_cross_entropy",
+                "validation_macro_auprc": macro_auprc,
+                "selection_metric": settings.checkpoint_metric,
+                "selection_score": selection_score,
                 "duration_seconds": duration_seconds,
+                **{
+                    f"learning_rate_{group.get('name', index)}": group["lr"]
+                    for index, group in enumerate(optimizer.param_groups)
+                },
+                **_device_memory_metrics(device),
             }
             history.append(epoch_record)
             pd.DataFrame(history).to_csv(history_path, index=False, lineterminator="\n")
             writer.add_scalar("loss/train", train_loss, epoch)
-            writer.add_scalar("loss/validation", validation_loss, epoch)
+            writer.add_scalar(f"loss/validation_{settings.loss_name}", validation_loss, epoch)
+            writer.add_scalar(
+                "loss/validation_mean_binary_cross_entropy",
+                validation_comparison_loss,
+                epoch,
+            )
             for metric_name, metric_value in metrics["macro"].items():
                 if metric_value is not None:
                     writer.add_scalar(f"validation_macro/{metric_name}", metric_value, epoch)
 
-            improved = validation_loss < best_validation_loss
             if improved:
+                best_selection_score = selection_score
                 best_validation_loss = validation_loss
                 best_epoch = epoch
                 epochs_without_improvement = 0
                 checkpoint = {
-                    "checkpoint_schema_version": 2,
+                    "checkpoint_schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
                     "epoch": epoch,
                     "model_version": settings.model_version,
-                    "architecture": "densenet121",
+                    "architecture": settings.architecture,
+                    "dropout": settings.dropout,
                     "model_state_dict": _cpu_state_dict(model),
                     "labels": list(settings.labels),
                     "thresholds": thresholds,
                     "manifest_sha256": contract.sha256,
                     "training_contract_sha256": training_contract_sha256,
+                    "config_sha256": config_sha256,
+                    "preprocessing_contract_sha256": preprocessing_contract_sha256,
                     "validation_loss": validation_loss,
+                    "validation_loss_name": settings.loss_name,
+                    "validation_comparison_loss": validation_comparison_loss,
+                    "validation_comparison_loss_name": "mean_binary_cross_entropy",
+                    "checkpoint_metric": settings.checkpoint_metric,
+                    "selection_score": selection_score,
                 }
                 torch.save(checkpoint, best_checkpoint_path)
                 _json_write(thresholds_path, thresholds)
@@ -653,7 +1136,15 @@ def train_from_config(
                         "split": "validation",
                         "epoch": epoch,
                         "image_count": len(targets),
-                        "loss": validation_loss,
+                        "loss": validation_comparison_loss,
+                        "loss_name": "mean_binary_cross_entropy",
+                        "optimization_loss": validation_loss,
+                        "optimization_loss_name": settings.loss_name,
+                        "manifest_sha256": contract.sha256,
+                        "training_contract_sha256": training_contract_sha256,
+                        "preprocessing_contract_sha256": preprocessing_contract_sha256,
+                        "checkpoint_metric": settings.checkpoint_metric,
+                        "selection_score": selection_score,
                         **metrics,
                     },
                 )
@@ -662,17 +1153,27 @@ def train_from_config(
 
             torch.save(
                 {
-                    "checkpoint_schema_version": 2,
+                    "checkpoint_schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
                     "epoch": epoch,
                     "model_version": settings.model_version,
-                    "architecture": "densenet121",
+                    "architecture": settings.architecture,
+                    "dropout": settings.dropout,
                     "model_state_dict": _cpu_state_dict(model),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scaler_state_dict": scaler.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
                     "labels": list(settings.labels),
                     "manifest_sha256": contract.sha256,
                     "training_contract_sha256": training_contract_sha256,
+                    "config_sha256": config_sha256,
+                    "preprocessing_contract_sha256": preprocessing_contract_sha256,
                     "validation_loss": validation_loss,
+                    "validation_loss_name": settings.loss_name,
+                    "validation_comparison_loss": validation_comparison_loss,
+                    "validation_comparison_loss_name": "mean_binary_cross_entropy",
+                    "checkpoint_metric": settings.checkpoint_metric,
+                    "selection_score": selection_score,
+                    "best_selection_score": best_selection_score,
                     "best_validation_loss": best_validation_loss,
                     "best_epoch": best_epoch,
                     "epochs_without_improvement": epochs_without_improvement,
@@ -686,7 +1187,9 @@ def train_from_config(
             )
             print(
                 f"Epoch {epoch}/{settings.epochs}: train_loss={train_loss:.6f} "
-                f"validation_loss={validation_loss:.6f} duration={duration_seconds:.1f}s"
+                f"validation_loss={validation_loss:.6f} "
+                f"{settings.checkpoint_metric}={selection_score:.6f} "
+                f"duration={duration_seconds:.1f}s"
             )
             if epochs_without_improvement >= settings.early_stopping_patience:
                 print(f"Early stopping after {epoch} epochs.")
@@ -696,22 +1199,71 @@ def train_from_config(
 
     if not best_checkpoint_path.is_file():
         raise TrainingError("Training completed without a validation checkpoint.")
+    best_checkpoint = torch.load(best_checkpoint_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(best_checkpoint["model_state_dict"], strict=True)
+    model.to(device)
+    (
+        _artifact_validation_loss,
+        artifact_targets,
+        artifact_probabilities,
+        artifact_patient_ids,
+        artifact_image_filenames,
+    ) = _validate(
+        model,
+        validation_loader,
+        criterion,
+        device,
+        use_mixed_precision=use_mixed_precision,
+        mixed_precision_dtype=mixed_precision_dtype,
+        max_batches=settings.max_validation_batches,
+    )
+    prediction_frame = prediction_frame_from_arrays(
+        image_filenames=artifact_image_filenames,
+        patient_ids=artifact_patient_ids,
+        split="validation",
+        targets=artifact_targets,
+        probabilities=artifact_probabilities,
+        labels=settings.labels,
+    )
+    prediction_artifact = write_prediction_artifact(
+        prediction_frame,
+        run_dir / "validation_predictions",
+        labels=settings.labels,
+        model_version=settings.model_version,
+        architecture=settings.architecture,
+        split="validation",
+        source_manifest_sha256=contract.sha256,
+        model_artifact_sha256=_sha256_path(best_checkpoint_path),
+    )
     _json_write(
         run_dir / "run_summary.json",
         {
             "educational_only": True,
             "clinical_use": False,
             "model_version": settings.model_version,
+            "architecture": settings.architecture,
+            "image_size": settings.image_size,
             "device": device.type,
             "seed": settings.seed,
             "best_epoch": best_epoch,
             "best_validation_loss": best_validation_loss,
+            "checkpoint_metric": settings.checkpoint_metric,
+            "best_selection_score": best_selection_score,
+            "loss": settings.loss_name,
+            "effective_batch_size": (settings.batch_size * settings.gradient_accumulation_steps),
             "manifest_sha256": contract.sha256,
+            "config_sha256": config_sha256,
             "training_contract_sha256": training_contract_sha256,
+            "preprocessing_contract_sha256": preprocessing_contract_sha256,
             "test_split_evaluated": False,
             "mixed_precision_enabled": use_mixed_precision,
+            "mixed_precision_dtype": (
+                settings.mixed_precision_dtype if use_mixed_precision else None
+            ),
+            "validation_prediction_artifact": str(prediction_artifact.directory),
             "completed_epochs": int(history[-1]["epoch"]),
             "resumed_from_checkpoint": str(resume_path) if resume_path else None,
+            **_device_memory_metrics(device),
         },
     )
     return TrainingOutputs(
@@ -721,6 +1273,8 @@ def train_from_config(
         thresholds=thresholds_path,
         best_epoch=best_epoch,
         best_validation_loss=best_validation_loss,
+        checkpoint_metric=settings.checkpoint_metric,
+        best_selection_score=best_selection_score,
         device=device.type,
     )
 

@@ -18,6 +18,7 @@ from cxr_poc.llm.schemas import (
     ClinicianReviewContext,
     ModelPredictionContext,
     PatientMessageDraft,
+    build_grounded_claims,
 )
 from cxr_poc.llm.tools import ToolRegistry
 from cxr_poc.workflow.service import WorkflowService
@@ -139,6 +140,15 @@ class ClinicalDraftAgent:
         )
         if draft.source_record_identifiers != expected_sources:
             raise AgentError("Draft source identifiers are incomplete or inconsistent.")
+        expected_claims = build_grounded_claims(
+            case=case,
+            predictions=predictions,
+            review=review,
+        )
+        if draft.grounded_claims != expected_claims:
+            raise AgentError(
+                "Draft grounded-claim ledger differs from the application-built source ledger."
+            )
         severity_statement = (
             f"Simulated clinician-assigned severity: {review.clinician_assigned_severity}."
         )

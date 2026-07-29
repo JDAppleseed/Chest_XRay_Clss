@@ -12,13 +12,20 @@ clinical, regulatory, security, or operational validation.
   they are not a prospectively adjudicated ground truth.
 - `No Finding` is represented only as the absence of the fourteen extracted
   labels. It does not prove that an image or patient is healthy.
-- The model was trained on one historical dataset. No independent external-site,
-  prospective, temporal, or geographic validation was performed.
+- The evaluated baseline was trained on one historical dataset. No independent
+  external-site, prospective, temporal, or geographic validation was performed.
+  CheXpert and VinDr preparation adapters are implemented, but an adapter is not
+  a completed external evaluation.
 - Only the configured frontal PA/AP demonstration path is supported. DICOM,
   lateral views, image-quality assessment, device annotations, and laterality
   handling are absent.
-- Subgroup performance, fairness, calibration, uncertainty calibration, and
-  confidence intervals were not evaluated.
+- The evaluation suite can report calibration, patient-cluster confidence
+  intervals, and exploratory age/recorded-sex/AP–PA subgroups. No new frozen
+  report has yet established those results for the 1024-pixel models, and the
+  available demographic fields do not support broad fairness conclusions.
+- NIH contains invalid recorded ages; the evaluation code quarantines ages
+  outside 0–120 from age-subgroup analysis without removing those images from
+  overall model metrics.
 
 ## Model behavior
 
@@ -27,14 +34,24 @@ clinical, regulatory, security, or operational validation.
 - The optional CAM path returns coarse, unvalidated activation-derived
   bounding-box candidates. These are not verified lesion detections or faithful
   explanations of why a score was produced.
+- A separate supervised RetinaNet implementation exists, but no trained,
+  frozen detector result has yet established localization performance. Runtime
+  smoke tests do not establish accuracy.
+- The NIH localization subset is small and selected: 984 boxes across 880 images
+  for eight findings. Missing annotations are not negative labels. There are no
+  localization confidence intervals, external localization results, or
+  population-like normal-image false-positive estimates.
 - Per-label thresholds maximize F1 on one validation split and may overfit that
-  split. They are not clinical cutoffs.
+  split. The high-resolution track still freezes validation-derived thresholds;
+  none are clinical cutoffs.
 - Rare labels have limited support. For example, the test set contains only 15
   positive Hernia labels, with AUPRC 0.030 and F1 0.038.
 - Performance varies substantially across labels. Macro test AUPRC is 0.225 and
   macro F1 is 0.288.
-- ImageNet pretraining and resizing to 224×224 may discard clinically relevant
-  detail.
+- The current verified baseline bundle resizes to 224×224 and may discard
+  relevant detail. The new classifier and detector experiment paths retain a
+  1024×1024 input before native hierarchical downsampling, but neither is a
+  validated replacement until training and held-out evaluation are complete.
 - Uploaded files are decoded as images but are not verified to be chest
   radiographs or to meet acquisition-quality requirements.
 
@@ -61,26 +78,25 @@ They are workflow demonstration fields, not clinically validated assessments.
   language model.
 - Local Ollama execution keeps requests on the configured loopback service but
   does not establish medical correctness, privacy compliance, or model fitness.
-- The real OpenRouter adapter and configured network model are not clinically
-  validated. Structured schemas and source checks cannot establish the factual
-  or medical correctness of generated text.
-- Real draft generation sends explicitly synthetic patient context, unconfirmed
-  classifier records, and simulated-clinician review content to OpenRouter and
-  its routed model provider. Do not use real patient data.
+- The optional OpenRouter adapter and any configured language model are not
+  clinically validated. Structured schemas and source checks cannot establish
+  factual or medical correctness.
+- When explicitly enabled, OpenRouter draft generation sends synthetic patient
+  context, unconfirmed classifier records, and simulated-clinician review
+  content to its routed provider. Do not use real patient data.
 - The API key is collected with `getpass` for each CLI process and is not
   persisted, but this is not a production secrets-management system.
 - Web retrieval is disabled. The system does not consult current guidelines or
   patient-specific medical evidence.
 - Structured validation enforces record shape and source-grounding checks
   constrain provenance, but neither establishes clinical correctness.
-- Simulation mode intentionally applies no diagnosis, care-pathway, treatment,
-  medication, ordering, or raw-score phrase filter. The LLM can discuss these
-  topics candidly with the simulated medical professional.
-- The remaining response constraints are structural record validity, source
-  provenance, synthetic-only context, and the visible not-for-clinical-use
-  disclaimer.
-- The clinician chat is held in process for the current demo and is not persisted
-  as a clinical record.
+- The opt-in professional research chat intentionally permits free-form
+  discussion of interpretations and options. Prompted evidence categories are
+  not a factuality guarantee.
+- Professional chat is isolated from persistence and held in memory by default.
+  It has no database, approval, patient-message, shell, web, or contact tool.
+  An explicitly requested ignored transcript export is still not a clinical
+  record.
 - The CLI decision trace is an inspectable summary derived from tool use and
   structured fields. It is not the provider's private chain-of-thought.
 - The draft and patient explanation are educational text only. A simulated
@@ -89,8 +105,9 @@ They are workflow demonstration fields, not clinically validated assessments.
 ## Application and operations
 
 - SQLite and a guided CLI are used for a local single-user demonstration.
-- The current classifier uses PyTorch MPS on supported Apple hardware. Runtime
-  acceleration does not change the model's validation limits.
+- The classifier and detector use PyTorch MPS on supported Apple hardware and
+  CUDA in the prepared RunPod profiles. Runtime acceleration does not change
+  validation limits.
 - There is no production authentication, authorization, audit-log service,
   encryption/key management, backup policy, concurrency design, availability
   target, or disaster recovery.
@@ -109,6 +126,8 @@ Appropriate use is limited to:
 
 - learning how patient-level data separation works;
 - demonstrating reproducible multi-label training and evaluation;
+- researching supervised bounding-box localization against supplied
+  annotations;
 - exploring provenance-preserving human review;
 - testing an approval-gated LLM workflow with synthetic records; and
 - presenting software-safety concepts in a nonclinical setting.

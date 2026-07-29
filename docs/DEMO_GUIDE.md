@@ -26,10 +26,11 @@ Continue only when status shows `"configured_provider": "ollama"`,
 
 ## Guided visual workflow
 
-Start the primary demonstration:
+Start the primary demonstration. Add the explicit professional-research
+assertion flag when you want the optional free-form local discussion:
 
 ```bash
-python scripts/cxr_cli.py demo
+python scripts/cxr_cli.py demo --professional-research-chat
 ```
 
 The CLI then conducts the workflow in order:
@@ -51,9 +52,11 @@ The CLI then conducts the workflow in order:
    synthetic-patient study plus immutable prediction.
 7. Displays synthetic patient context and all fourteen probabilities, frozen
    thresholds, and threshold flags as unconfirmed model output.
-8. When CAM candidates exist, writes an ignored derived PNG with red boxes and
-   labels, keeps the original image unchanged, and opens both for comparison.
-   The overlay is marked as weakly supervised and unvalidated.
+8. When CAM candidates exist, writes a separate ignored CAM PNG with red boxes
+   and keeps the original image unchanged. If an explicit trained-detector
+   checkpoint was supplied, it also writes a distinct RetinaNet overlay,
+   provenance JSON, and SHA-256 sidecar. The CLI never presents a CAM candidate
+   as a supervised detection.
 9. Prompts the simulated clinician to accept, edit, or reject the findings and
    manually enter `not_assessed`, `mild`, `moderate`, or `severe`.
 10. Retrieves the persisted synthetic context, classifier record, and clinician
@@ -61,9 +64,12 @@ The CLI then conducts the workflow in order:
    bounded records to Ollama. The returned structured draft is validated locally
    before persistence.
 11. Displays the draft and a high-level record-derived decision trace.
-12. Opens a multi-turn clinician–LLM discussion. Ask about interpretations,
-    differential considerations, care pathways, tests, treatments, medications,
-    monitoring, or escalation; enter `done` to continue.
+12. If `--professional-research-chat` was supplied, displays the professional
+    synthetic-research assertion and opens a separate, ephemeral local Ollama
+    discussion. Ask about interpretations, differential considerations, care
+    pathways, tests, treatments, medications, monitoring, or escalation; enter
+    `done` to continue. The free-form chat cannot write, approve, or feed patient
+    messaging.
 13. Asks the human to approve or edit the patient-friendly summary and
     educational next steps.
 14. Generates and prints the final patient-friendly message only after explicit
@@ -80,6 +86,27 @@ python scripts/cxr_cli.py demo --no-open-image
 
 The terminal-native X-ray preview and full metadata panel remain visible; only
 the additional host viewer is disabled.
+
+Professional-chat history is discarded by default. Add
+`--export-research-chat` only when an ignored local JSON research artifact is
+intended. See
+[PROFESSIONAL_RESEARCH_CHAT.md](PROFESSIONAL_RESEARCH_CHAT.md) for the standalone
+chat command and exact boundary.
+
+To include the optional supervised red-box view after training a detector:
+
+```bash
+python scripts/cxr_cli.py demo \
+  --professional-research-chat \
+  --detector-checkpoint \
+    artifacts/localization/retinanet-r50-fpn-1024-nihbbox-v1/best_detector.pt \
+  --detector-device mps \
+  --detector-score-threshold 0.25
+```
+
+Without `--detector-checkpoint`, the detector is not loaded. A checkpoint
+existing is not evidence of useful accuracy; review its frozen validation and
+locked-test reports before interpreting its boxes.
 
 For the configured multi-label positive demonstration, select subject `4`
 (`SYN-000004`). Its configuration-owned override selects

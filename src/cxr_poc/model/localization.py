@@ -61,7 +61,17 @@ def run_dense_classifier_with_cam(
 
     features_module = getattr(model, "features", None)
     classifier = getattr(model, "classifier", None)
-    if not isinstance(features_module, nn.Module) or not isinstance(classifier, nn.Linear):
+    linear_classifier = (
+        classifier
+        if isinstance(classifier, nn.Linear)
+        else classifier[-1]
+        if isinstance(classifier, nn.Sequential)
+        and len(classifier) == 2
+        and isinstance(classifier[0], nn.Dropout)
+        and isinstance(classifier[-1], nn.Linear)
+        else None
+    )
+    if not isinstance(features_module, nn.Module) or linear_classifier is None:
         return model(image_batch), ()
 
     feature_maps = F.relu(features_module(image_batch), inplace=False)
@@ -70,11 +80,11 @@ def run_dense_classifier_with_cam(
     pooled = F.adaptive_avg_pool2d(feature_maps, (1, 1)).flatten(1)
     logits = classifier(pooled)
     probabilities = torch.sigmoid(logits).detach().cpu().numpy()[0]
-    if logits.shape != (1, len(labels)) or classifier.weight.shape[0] != len(labels):
+    if logits.shape != (1, len(labels)) or linear_classifier.weight.shape[0] != len(labels):
         return logits, ()
 
     candidates: list[BoundingBoxCandidate] = []
-    weights = classifier.weight.detach()
+    weights = linear_classifier.weight.detach()
     feature_height, feature_width = feature_maps.shape[-2:]
     for label_index, label in enumerate(labels):
         probability = float(probabilities[label_index])

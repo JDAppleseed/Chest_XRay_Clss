@@ -13,12 +13,13 @@ from cxr_poc.model.localization import (
 
 
 class TinyCamNetwork(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, *, dropout: bool = False) -> None:
         super().__init__()
         self.features = nn.Identity()
-        self.classifier = nn.Linear(3, 2, bias=False)
+        linear = nn.Linear(3, 2, bias=False)
+        self.classifier = nn.Sequential(nn.Dropout(0.2), linear) if dropout else linear
         with torch.no_grad():
-            self.classifier.weight.copy_(
+            linear.weight.copy_(
                 torch.tensor(
                     [
                         [1.0, 0.0, 0.0],
@@ -60,6 +61,25 @@ def test_cam_generates_coarse_box_only_for_threshold_positive_labels() -> None:
     )
     assert candidate.method == "weakly_supervised_cam"
     assert candidate.validation_status == "unvalidated_candidate"
+
+
+def test_cam_supports_densenet_head_with_configured_dropout() -> None:
+    image = torch.zeros(1, 3, 4, 4)
+    image[:, 0, :2, :2] = 4
+    model = TinyCamNetwork(dropout=True).eval()
+
+    logits, candidates = run_dense_classifier_with_cam(
+        model,
+        image,
+        labels=("Mass", "Nodule"),
+        thresholds={"Mass": 0.5, "Nodule": 0.9},
+        image_width=400,
+        image_height=200,
+        heatmap_threshold=0.6,
+    )
+
+    assert logits.shape == (1, 2)
+    assert tuple(candidate.label for candidate in candidates) == ("Mass",)
 
 
 def test_localization_overlap_metrics_report_iou_and_iobb() -> None:

@@ -17,13 +17,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from torch import nn
 
 from cxr_poc import SAFETY_NOTICE
-from cxr_poc.data.dataset import build_image_transform
-from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES
+from cxr_poc.data.dataset import (
+    build_image_transform,
+    classification_preprocessing_contract,
+    classification_preprocessing_sha256,
+)
+from cxr_poc.model.finalize import BUNDLE_REQUIRED_FILES, BUNDLE_TEST_PREDICTION_FILES
 from cxr_poc.model.localization import (
     BoundingBoxCandidate,
     run_dense_classifier_with_cam,
 )
-from cxr_poc.model.network import build_densenet121
+from cxr_poc.model.network import (
+    SUPPORTED_ARCHITECTURES,
+    build_classifier,
+    build_densenet121,
+)
 
 
 class BundleError(RuntimeError):
@@ -52,7 +60,12 @@ class InferenceResult(BaseModel):
     clinical_use: Literal[False] = False
     safety_notice: str = SAFETY_NOTICE
     model_version: str = Field(min_length=1)
-    architecture: Literal["densenet121"] = "densenet121"
+    architecture: Literal[
+        "densenet121",
+        "convnext_tiny",
+        "swin_v2_t",
+        "efficientnet_v2_s",
+    ] = "densenet121"
     bundle_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     training_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     input_path: str = Field(min_length=1)
@@ -92,6 +105,14 @@ def _require_mapping(value: Any, name: str) -> dict[str, Any]:
     return value
 
 
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 def _resolve_device(requested: str) -> torch.device:
     if requested not in {"auto", "cpu", "mps", "cuda"}:
         raise BundleError("Inference device must be auto, cpu, mps, or cuda.")
@@ -110,7 +131,7 @@ def _resolve_device(requested: str) -> torch.device:
 
 @dataclass
 class LocalModelBundle:
-    """Loaded DenseNet and immutable inference metadata."""
+    """Loaded classifier and immutable inference metadata."""
 
     bundle_dir: Path
     model: nn.Module
@@ -119,6 +140,8 @@ class LocalModelBundle:
     thresholds: dict[str, float]
     image_size: int
     model_version: str
+    architecture: str
+    dropout: float
     training_manifest_sha256: str
     bundle_manifest_sha256: str
 
@@ -129,7 +152,7 @@ class LocalModelBundle:
         *,
         device: str = "auto",
     ) -> LocalModelBundle:
-        """Verify every bundle file and strictly load the saved DenseNet."""
+        """Verify every bundle file and strictly load the saved classifier."""
 
         resolved_dir = Path(bundle_dir).expanduser().resolve()
         if not resolved_dir.is_dir():
@@ -194,8 +217,12 @@ class LocalModelBundle:
             raise BundleError(f"Could not load bundle configuration: {error}") from error
         config = _require_mapping(raw_config, "config")
         model_config = _require_mapping(config.get("model"), "config.model")
-        if model_config.get("architecture") != "densenet121":
-            raise BundleError("Bundle configuration architecture must be densenet121.")
+        architecture = model_config.get("architecture")
+        if architecture not in SUPPORTED_ARCHITECTURES:
+            raise BundleError(
+                "Bundle configuration architecture must be one of "
+                f"{', '.join(SUPPORTED_ARCHITECTURES)}."
+            )
         if model_config.get("grayscale_to_rgb") is not True:
             raise BundleError("Bundle must preserve grayscale-to-RGB preprocessing.")
         image_size = model_config.get("image_size")
@@ -204,6 +231,14 @@ class LocalModelBundle:
         freeze_backbone = model_config.get("freeze_backbone")
         if not isinstance(freeze_backbone, bool):
             raise BundleError("Bundle freeze_backbone setting must be boolean.")
+        dropout_value = model_config.get("dropout", 0.0)
+        if (
+            isinstance(dropout_value, bool)
+            or not isinstance(dropout_value, (int, float))
+            or not 0 <= float(dropout_value) < 1
+        ):
+            raise BundleError("Bundle classifier dropout must be in [0, 1).")
+        dropout = float(dropout_value)
 
         training_manifest = _require_mapping(
             _load_json(resolved_dir / "training_manifest.json"), "training_manifest"
@@ -214,6 +249,111 @@ class LocalModelBundle:
             or training_manifest.get("manifest_sha256") != manifest_sha256
         ):
             raise BundleError("Bundle and training manifest checksums do not agree.")
+
+        provenance_fields = (
+            "config_sha256",
+            "training_contract_sha256",
+            "preprocessing_contract",
+            "preprocessing_contract_sha256",
+            "source_checkpoint_sha256",
+            "model_artifact_sha256",
+            "test_prediction_artifact",
+        )
+        has_provenance_contract = any(field in bundle_manifest for field in provenance_fields)
+        if has_provenance_contract and not all(
+            field in bundle_manifest for field in provenance_fields
+        ):
+            raise BundleError("Bundle has an incomplete exact-provenance contract.")
+        if has_provenance_contract:
+            expected_preprocessing = classification_preprocessing_contract(image_size)
+            expected_preprocessing_sha256 = classification_preprocessing_sha256(image_size)
+            config_sha256 = bundle_manifest["config_sha256"]
+            training_contract_sha256 = bundle_manifest["training_contract_sha256"]
+            preprocessing_contract_sha256 = bundle_manifest["preprocessing_contract_sha256"]
+            source_checkpoint_sha256 = bundle_manifest["source_checkpoint_sha256"]
+            model_artifact_sha256 = bundle_manifest["model_artifact_sha256"]
+            if not all(
+                _is_sha256(value)
+                for value in (
+                    config_sha256,
+                    training_contract_sha256,
+                    preprocessing_contract_sha256,
+                    source_checkpoint_sha256,
+                    model_artifact_sha256,
+                )
+            ):
+                raise BundleError("Bundle exact-provenance SHA-256 values are invalid.")
+            if (
+                bundle_manifest["preprocessing_contract"] != expected_preprocessing
+                or preprocessing_contract_sha256 != expected_preprocessing_sha256
+            ):
+                raise BundleError("Bundle preprocessing contract differs from runtime behavior.")
+            if config_sha256 != _sha256(resolved_dir / "config.yaml"):
+                raise BundleError("Bundle config SHA-256 differs from config.yaml.")
+            if model_artifact_sha256 != _sha256(resolved_dir / "model.pt"):
+                raise BundleError("Bundle model SHA-256 differs from model.pt.")
+            expected_training_provenance = {
+                "config_sha256": config_sha256,
+                "training_contract_sha256": training_contract_sha256,
+                "preprocessing_contract": expected_preprocessing,
+                "preprocessing_contract_sha256": preprocessing_contract_sha256,
+                "source_checkpoint_sha256": source_checkpoint_sha256,
+                "model_artifact_sha256": model_artifact_sha256,
+            }
+            training_provenance_mismatches = [
+                key
+                for key, expected in expected_training_provenance.items()
+                if training_manifest.get(key) != expected
+            ]
+            if training_provenance_mismatches:
+                raise BundleError(
+                    "Training manifest differs from exact bundle provenance: "
+                    f"{training_provenance_mismatches}"
+                )
+
+            prediction_contract = _require_mapping(
+                bundle_manifest["test_prediction_artifact"],
+                "bundle_manifest.test_prediction_artifact",
+            )
+            expected_prediction_files = list(BUNDLE_TEST_PREDICTION_FILES)
+            if (
+                prediction_contract.get("directory") != "test_predictions"
+                or prediction_contract.get("required_files") != expected_prediction_files
+            ):
+                raise BundleError("Bundle test-prediction inventory is invalid.")
+            prediction_hashes = _require_mapping(
+                prediction_contract.get("file_sha256"),
+                "bundle_manifest.test_prediction_artifact.file_sha256",
+            )
+            if set(prediction_hashes) != set(expected_prediction_files):
+                raise BundleError("Bundle test-prediction hashes are incomplete.")
+            for relative_name in expected_prediction_files:
+                expected_hash = prediction_hashes[relative_name]
+                prediction_path = resolved_dir / relative_name
+                if (
+                    not prediction_path.is_file()
+                    or not _is_sha256(expected_hash)
+                    or _sha256(prediction_path) != expected_hash
+                ):
+                    raise BundleError(f"Bundle test-prediction checksum mismatch: {relative_name}")
+            prediction_manifest_path = (
+                resolved_dir / "test_predictions" / "prediction_manifest.json"
+            )
+            prediction_manifest = _require_mapping(
+                _load_json(prediction_manifest_path),
+                "test_predictions.prediction_manifest",
+            )
+            if (
+                prediction_contract.get("prediction_manifest_sha256")
+                != _sha256(prediction_manifest_path)
+                or prediction_contract.get("predictions_sha256")
+                != prediction_manifest.get("predictions_sha256")
+                or prediction_contract.get("model_artifact_sha256") != model_artifact_sha256
+                or prediction_manifest.get("model_artifact_sha256") != model_artifact_sha256
+                or prediction_manifest.get("source_manifest_sha256") != manifest_sha256
+                or prediction_manifest.get("split") != "test"
+            ):
+                raise BundleError("Bundle test-prediction provenance is inconsistent.")
 
         try:
             checkpoint = torch.load(
@@ -226,23 +366,41 @@ class LocalModelBundle:
         checkpoint = _require_mapping(checkpoint, "model.pt")
         expected_checkpoint = {
             "bundle_schema_version": 1,
-            "architecture": "densenet121",
+            "architecture": architecture,
             "model_version": bundle_manifest.get("model_version"),
             "labels": list(labels),
             "thresholds": thresholds,
             "manifest_sha256": manifest_sha256,
         }
+        if has_provenance_contract:
+            expected_checkpoint.update(
+                {
+                    "config_sha256": config_sha256,
+                    "training_contract_sha256": training_contract_sha256,
+                    "preprocessing_contract_sha256": preprocessing_contract_sha256,
+                    "source_checkpoint_sha256": source_checkpoint_sha256,
+                }
+            )
         mismatches = [
             key for key, expected in expected_checkpoint.items() if checkpoint.get(key) != expected
         ]
         if mismatches:
             raise BundleError(f"Model checkpoint disagrees with bundle metadata: {mismatches}")
 
-        model = build_densenet121(
-            len(labels),
-            imagenet_pretrained=False,
-            freeze_backbone=freeze_backbone,
-        )
+        if architecture == "densenet121" and dropout == 0:
+            model = build_densenet121(
+                len(labels),
+                imagenet_pretrained=False,
+                freeze_backbone=freeze_backbone,
+            )
+        else:
+            model = build_classifier(
+                architecture,
+                len(labels),
+                imagenet_pretrained=False,
+                freeze_backbone=freeze_backbone,
+                dropout=dropout,
+            )
         try:
             model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         except (KeyError, RuntimeError) as error:
@@ -262,6 +420,8 @@ class LocalModelBundle:
             thresholds=thresholds,
             image_size=image_size,
             model_version=model_version,
+            architecture=architecture,
+            dropout=dropout,
             training_manifest_sha256=manifest_sha256,
             bundle_manifest_sha256=_sha256(bundle_manifest_path),
         )
@@ -308,6 +468,7 @@ class LocalModelBundle:
         )
         return InferenceResult(
             model_version=self.model_version,
+            architecture=self.architecture,
             bundle_manifest_sha256=self.bundle_manifest_sha256,
             training_manifest_sha256=self.training_manifest_sha256,
             input_path=str(resolved_image),

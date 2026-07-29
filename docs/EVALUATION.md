@@ -1,10 +1,12 @@
-# Model evaluation
+# Evaluated 224-pixel DenseNet baseline
 
 > **Educational proof of concept. Not for clinical use.**
 
-These results demonstrate a reproducible research pipeline. They are not
-clinical validation, diagnostic performance claims, or evidence that the model
-is suitable for patient care.
+These are the frozen results for the original `densenet121-full-v1` bundle, not
+results for the new 1024-pixel classifier or supervised detector. They
+demonstrate a reproducible research pipeline; they are not clinical validation,
+diagnostic performance claims, or evidence that the model is suitable for
+patient care.
 
 ## Evaluation protocol
 
@@ -92,4 +94,3 @@ python scripts/verify_demo_readiness.py \
 The command re-hashes the bundle, strictly loads the DenseNet state, validates
 all per-label metrics and threshold provenance, inspects the database safety
 records, and verifies a completed approval-gated workflow.
-

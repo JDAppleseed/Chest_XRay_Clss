@@ -43,7 +43,6 @@ from cxr_poc.demo_images import (
 )
 from cxr_poc.llm.agent import AgentError
 from cxr_poc.llm.providers import (
-    ClinicianChatLLMProvider,
     DeterministicMockProvider,
     LLMProvider,
     OllamaProvider,
@@ -51,9 +50,21 @@ from cxr_poc.llm.providers import (
     ProviderError,
     ProviderResponseError,
 )
+from cxr_poc.llm.research_chat import (
+    PROFESSIONAL_OPERATOR_ASSERTION,
+    PROFESSIONAL_RESEARCH_BANNER,
+    ProfessionalResearchChatError,
+    ProfessionalResearchChatProvider,
+    ProfessionalResearchChatSession,
+    ProfessionalResearchContext,
+)
 from cxr_poc.llm.schemas import content_warnings
 from cxr_poc.llm.settings import LLMSettings
 from cxr_poc.llm.tools import ToolError
+from cxr_poc.model.detection_artifacts import (
+    DetectionArtifacts,
+    create_supervised_detection_artifacts,
+)
 from cxr_poc.model.inference import BundleError, LocalModelBundle
 from cxr_poc.readiness import DemoReadinessAuditor
 from cxr_poc.runtime_secrets import (
@@ -83,7 +94,30 @@ CLI_ERRORS = (
     ValidationError,
     ValueError,
     WorkflowError,
+    ProfessionalResearchChatError,
 )
+
+
+def _add_optional_detector_arguments(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--detector-checkpoint",
+        type=Path,
+        help=(
+            "Explicitly run the separate supervised RetinaNet research detector "
+            "from this checksummed checkpoint."
+        ),
+    )
+    subparser.add_argument(
+        "--detector-score-threshold",
+        type=float,
+        default=None,
+        help="Score threshold for optional supervised detector boxes (default: 0.25).",
+    )
+    subparser.add_argument(
+        "--detector-device",
+        choices=("auto", "cpu", "mps", "cuda"),
+        help="Optional detector device; defaults to --device or local-demo inference device.",
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -117,6 +151,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     demo.add_argument("--view-position", choices=("PA", "AP"))
     demo.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"))
+    _add_optional_detector_arguments(demo)
     demo.add_argument(
         "--no-open-image",
         action="store_true",
@@ -127,6 +162,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     demo.add_argument("--reviewer-id", default="SIM-CLINICIAN-CLI")
     demo.add_argument("--approver-id", default="SIM-CLINICIAN-CLI")
+    demo.add_argument(
+        "--professional-research-chat",
+        action="store_true",
+        help=(
+            "Assert professional synthetic-research use and enable the isolated, "
+            "ephemeral local chat after draft generation."
+        ),
+    )
+    demo.add_argument(
+        "--export-research-chat",
+        action="store_true",
+        help=(
+            "Explicitly export professional-chat turns under ignored artifacts; "
+            "requires --professional-research-chat."
+        ),
+    )
 
     studies = subparsers.add_parser("studies", help="List studies for a synthetic patient.")
     patient_selector = studies.add_mutually_exclusive_group(required=True)
@@ -141,6 +192,7 @@ def _parser() -> argparse.ArgumentParser:
     predict.add_argument("--image", type=Path, required=True)
     predict.add_argument("--view-position", choices=("PA", "AP"), required=True)
     predict.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"))
+    _add_optional_detector_arguments(predict)
 
     for command, help_text in (
         ("show", "Show the complete current study workflow as JSON."),
@@ -151,6 +203,23 @@ def _parser() -> argparse.ArgumentParser:
     ):
         subparser = subparsers.add_parser(command, help=help_text)
         subparser.add_argument("--study-id", required=True)
+
+    professional_chat = subparsers.add_parser(
+        "professional-chat",
+        help="Run isolated, ephemeral local research chat for an existing structured draft.",
+    )
+    professional_chat.add_argument("--study-id", required=True)
+    professional_chat.add_argument(
+        "--operator-assertion",
+        required=True,
+        choices=(PROFESSIONAL_OPERATOR_ASSERTION,),
+        help="Required exact assertion token for professional synthetic-research use.",
+    )
+    professional_chat.add_argument(
+        "--export-transcript",
+        action="store_true",
+        help="Explicitly export the otherwise ephemeral transcript under ignored artifacts.",
+    )
 
     review = subparsers.add_parser(
         "review",
@@ -521,6 +590,42 @@ def _present_localization_overlay(
     return overlay_path
 
 
+def _present_supervised_detector(
+    *,
+    checkpoint_path: Path,
+    image_path: Path,
+    output_dir: Path,
+    artifact_stem: str,
+    requested_device: str,
+    score_threshold: float,
+    launch_viewer: bool,
+    present: bool = True,
+) -> DetectionArtifacts:
+    """Run and present the explicitly enabled detector outside workflow state."""
+
+    artifacts = create_supervised_detection_artifacts(
+        checkpoint_path=checkpoint_path,
+        image_path=image_path,
+        output_dir=output_dir,
+        artifact_stem=artifact_stem,
+        requested_device=requested_device,
+        score_threshold=score_threshold,
+    )
+    if present:
+        print("\nOriginal + supervised RetinaNet visualization")
+        print(f"  Original (unaltered): {image_path}")
+        print(f"  Separate red-box overlay: {artifacts.overlay_path}")
+        print(f"  Checksummed provenance JSON: {artifacts.report_path}")
+        print(f"  JSON SHA-256 sidecar: {artifacts.report_checksum_path}")
+        print(f"  Trained detector candidates: {len(artifacts.result.candidates)}")
+        print(
+            "  Detector warning: trained only on the limited NIH eight-finding box "
+            "subset; not clinically validated and separate from CAM."
+        )
+        _present_image(artifacts.overlay_path, launch_viewer=launch_viewer)
+    return artifacts
+
+
 def _prompt_review(snapshot: StudyWorkflowSnapshot) -> tuple[str, tuple[str, ...], str, str]:
     decision = _prompt_choice("Simulated clinician decision", ("accept", "edit", "reject"))
     if decision == "accept":
@@ -585,47 +690,65 @@ def _print_draft_for_human(snapshot: StudyWorkflowSnapshot) -> None:
     for item in payload.general_educational_options:
         print(f"    - {item}")
     print(f"  Draft patient-friendly explanation: {payload.patient_friendly_explanation}")
+    print("  Application-built grounded-claim ledger:")
+    for claim in payload.grounded_claims:
+        source_ids = ", ".join(claim.source_record_identifiers) or "no case record"
+        print(f"    - [{claim.evidence_class.value}] {claim.text} (sources: {source_ids})")
     warnings = content_warnings(payload, patient_facing=False)
     if warnings:
         print(f"  ⚠ Advisory content flag: {', '.join(warnings)}.")
     print("  This draft is not approved and cannot yet produce a patient message.")
 
 
-def _run_clinician_case_chat(
+def _run_professional_research_chat(
     provider: LLMProvider,
     snapshot: StudyWorkflowSnapshot,
-) -> None:
+    *,
+    operator_assertion: str,
+    export_dir: Path,
+    export_transcript: bool,
+) -> tuple[int, Path | None]:
     if snapshot.draft is None:
-        raise DemoServiceError("A structured draft is required before clinician chat.")
-    if not isinstance(provider, ClinicianChatLLMProvider):
-        raise DemoServiceError("The configured LLM provider does not support clinician chat.")
-
-    print("\nClinician–LLM synthetic case discussion")
-    print(f"  {SAFETY_NOTICE} Synthetic patient data only.")
-    print(
-        "  Ask about interpretations, differential considerations, possible care pathways, "
-        "tests, treatments, medications, monitoring, or escalation."
+        raise DemoServiceError("A structured draft is required before professional chat.")
+    if not isinstance(provider, ProfessionalResearchChatProvider):
+        raise DemoServiceError(
+            "Professional research chat requires the local Ollama provider "
+            "or explicit deterministic mock mode."
+        )
+    context = ProfessionalResearchContext.from_draft(snapshot.draft.payload)
+    session = ProfessionalResearchChatSession(
+        provider=provider,
+        context=context,
+        operator_assertion=operator_assertion,
     )
-    print("  Type done to continue to approval.")
-    history: list[dict[str, str]] = []
+
+    print(f"\n{PROFESSIONAL_RESEARCH_BANNER}")
+    print(f"  Operator assertion accepted: {PROFESSIONAL_OPERATOR_ASSERTION}")
+    print(
+        "  Discuss interpretations, differentials, care pathways, tests, treatments, "
+        "medications, monitoring, escalation, alternatives, and uncertainty in any "
+        "useful professional format."
+    )
+    print(
+        "  The response must keep recorded evidence, model output, clinician review, "
+        "general information, and unknowns distinct."
+    )
+    print("  History is in memory only. Type done to finish.")
     while True:
-        question = input("\nClinician: ").strip()
+        question = input("\nProfessional: ").strip()
         if question.lower() in {"done", "exit", "quit"}:
-            return
+            break
         if not question:
             continue
-        response = provider.generate_clinician_chat_response(
-            draft=snapshot.draft.payload,
-            question=question,
-            history=history,
-        )
+        response = session.ask(question)
         print(f"\nLLM: {response}")
-        history.extend(
-            (
-                {"role": "user", "content": question},
-                {"role": "assistant", "content": response},
-            )
-        )
+    exported_path = None
+    if export_transcript and session.messages:
+        exported_path = session.export_transcript(export_dir=export_dir)
+        print(f"  Explicit ignored local transcript export: {exported_path}")
+    elif session.messages:
+        print("  Ephemeral transcript discarded; no workflow record was written.")
+    return len(session.messages), exported_path
 
 
 def _run_guided_demo(
@@ -708,6 +831,22 @@ def _run_guided_demo(
         output_dir=settings.database_path.parent / "overlays",
         launch_viewer=not arguments.no_open_image,
     )
+    if arguments.detector_checkpoint is not None:
+        _present_supervised_detector(
+            checkpoint_path=arguments.detector_checkpoint,
+            image_path=image_path,
+            output_dir=settings.database_path.parent / "supervised_localization",
+            artifact_stem=study_id,
+            requested_device=(
+                arguments.detector_device or arguments.device or settings.inference_device
+            ),
+            score_threshold=(
+                arguments.detector_score_threshold
+                if arguments.detector_score_threshold is not None
+                else 0.25
+            ),
+            launch_viewer=not arguments.no_open_image,
+        )
 
     decision, reviewed_findings, severity, notes = _prompt_review(snapshot)
     review_id = service.record_review(
@@ -725,7 +864,21 @@ def _run_guided_demo(
     draft_id = service.generate_draft(study_id)
     snapshot = service.get_study_workflow(study_id)
     _print_draft_for_human(snapshot)
-    _run_clinician_case_chat(provider, snapshot)
+    if arguments.export_research_chat and not arguments.professional_research_chat:
+        raise DemoServiceError("--export-research-chat requires --professional-research-chat.")
+    if arguments.professional_research_chat:
+        _run_professional_research_chat(
+            provider,
+            snapshot,
+            operator_assertion=PROFESSIONAL_OPERATOR_ASSERTION,
+            export_dir=settings.database_path.parent / "research_chat",
+            export_transcript=arguments.export_research_chat,
+        )
+    else:
+        print(
+            "\nProfessional research chat was not enabled. Pass "
+            "--professional-research-chat to make the required operator assertion."
+        )
 
     approval = _prompt_choice(
         "Approve or edit this draft for patient-message generation?",
@@ -814,6 +967,17 @@ def _run_readiness(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     arguments = parser.parse_args(argv)
+    if arguments.command in {"demo", "predict"}:
+        if arguments.detector_checkpoint is None and (
+            arguments.detector_device is not None or arguments.detector_score_threshold is not None
+        ):
+            parser.error(
+                "--detector-device and --detector-score-threshold require --detector-checkpoint."
+            )
+        if arguments.detector_score_threshold is not None and not (
+            0 <= arguments.detector_score_threshold <= 1
+        ):
+            parser.error("--detector-score-threshold must be in [0, 1].")
 
     try:
         settings = load_local_demo_settings(arguments.config)
@@ -877,10 +1041,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 upload_dir=settings.database_path.parent / "uploads",
                 bundle=bundle,
             )
+            detector_artifacts = None
+            if arguments.detector_checkpoint is not None:
+                detector_artifacts = _present_supervised_detector(
+                    checkpoint_path=arguments.detector_checkpoint,
+                    image_path=image_path,
+                    output_dir=settings.database_path.parent / "supervised_localization",
+                    artifact_stem=study_id,
+                    requested_device=(
+                        arguments.detector_device or arguments.device or settings.inference_device
+                    ),
+                    score_threshold=(
+                        arguments.detector_score_threshold
+                        if arguments.detector_score_threshold is not None
+                        else 0.25
+                    ),
+                    launch_viewer=False,
+                    present=False,
+                )
             output = {
                 "command": "predict",
                 "study_id": study_id,
                 "prediction_id": prediction_id,
+                "supervised_localization": (
+                    {
+                        "result": detector_artifacts.result.model_dump(mode="json"),
+                        "overlay_path": str(detector_artifacts.overlay_path),
+                        "report_path": str(detector_artifacts.report_path),
+                        "report_checksum_path": str(detector_artifacts.report_checksum_path),
+                        "persisted_to_workflow_database": False,
+                    }
+                    if detector_artifacts is not None
+                    else None
+                ),
                 "workflow": _workflow_payload(service.get_study_workflow(study_id)),
             }
         elif arguments.command in {"show", "history", "state"}:
@@ -935,6 +1128,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else []
                 ),
                 "workflow": _workflow_payload(snapshot),
+            }
+        elif arguments.command == "professional-chat":
+            snapshot = service.get_study_workflow(arguments.study_id)
+            message_count, exported_path = _run_professional_research_chat(
+                provider,
+                snapshot,
+                operator_assertion=arguments.operator_assertion,
+                export_dir=settings.database_path.parent / "research_chat",
+                export_transcript=arguments.export_transcript,
+            )
+            output = {
+                "command": "professional-chat",
+                "study_id": snapshot.study_id,
+                "ephemeral_message_count": message_count,
+                "workflow_records_written": 0,
+                "transcript_exported": exported_path is not None,
+                "export_path": str(exported_path) if exported_path is not None else None,
             }
         elif arguments.command == "approve":
             snapshot = service.get_study_workflow(arguments.study_id)

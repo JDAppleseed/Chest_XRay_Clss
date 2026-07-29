@@ -4,6 +4,7 @@ set -euo pipefail
 cxr_workspace_root="${CXR_WORKSPACE_ROOT:-/workspace}"
 cxr_project_dir="${CXR_PROJECT_DIR:-${cxr_workspace_root}/chest-xray-cds-poc}"
 cxr_venv_dir="${CXR_VENV_DIR:-${cxr_project_dir}/.venv-runpod}"
+cxr_preflight_config="${CXR_PREFLIGHT_CONFIG:-${cxr_project_dir}/configs/full_train.yaml}"
 
 if [[ "${cxr_workspace_root}" != "/workspace" ]]; then
   echo "CXR_WORKSPACE_ROOT must remain /workspace on RunPod." >&2
@@ -41,6 +42,7 @@ python -m pip install --no-deps --editable "${cxr_project_dir}"
 
 cd "${cxr_project_dir}"
 python scripts/runpod_preflight.py \
+  --config "${cxr_preflight_config}" \
   --phase environment \
   --report "${cxr_project_dir}/artifacts/runpod/environment-preflight.json"
 

@@ -2,103 +2,160 @@
 
 > **Educational research system. Not for clinical use.**
 
-The project is evolving into a local-first chest X-ray research and
-clinician-review system. Local execution improves privacy and availability, but
-it does not make the model clinically validated or suitable for autonomous use.
+This is a local-first chest X-ray research and synthetic clinician-review
+system. Local execution improves control over data movement and availability; it
+does not make a model clinically validated or suitable for autonomous use.
 
-## Current local runtime
+## Implemented topology
 
 ```text
-Chest X-ray
+Verified NIH inputs
+    ├─ patient-isolated, checksummed classification manifest
+    │    └─ 14-label classifier registry
+    │         ├─ DenseNet-121 / ConvNeXt-Tiny / Swin V2-T / EfficientNet V2-S
+    │         ├─ retained 1024×1024 input
+    │         ├─ Apple MPS or CUDA
+    │         └─ checksummed bundle + immutable per-image predictions
     │
-    ├─ checksummed PyTorch DenseNet-121
-    │    └─ Apple MPS on supported Macs
-    │
-    ├─ 14-label probabilities + frozen thresholds
-    │    └─ weakly supervised CAM bounding-box candidates
-    │
-    ├─ synthetic SQLite workflow + append-only review
-    │
-    └─ loopback-only Ollama
-         └─ Pydantic-validated drafts and approval-gated messages
+    └─ supplied NIH bounding boxes + the same patient split
+         └─ 8-label RetinaNet ResNet50-FPN at 1024×1024
+              └─ checksummed checkpoint + separate red-box overlay
+
+Immutable predictions
+    └─ discrimination, threshold, calibration, bootstrap, subgroup,
+       data-quality, and external-adapter evaluation artifacts
+
+Verified classifier bundle
+    └─ synthetic SQLite workflow + append-only review
+         ├─ bounded, source-linked persisted draft
+         ├─ explicit human approval gate
+         └─ isolated loopback-Ollama professional research chat
 ```
 
+The shipped local bundle remains the previously evaluated 224-pixel
+DenseNet-121 baseline. The repository now implements the 1024-pixel classifier
+and detector tracks, but those tracks do not become replacements until a
+completed run produces frozen, checksummed validation and held-out results.
+
+## High-resolution classifier
+
+The classifier transform decodes a source radiograph, converts it to three
+channels, and directly resizes to the configured 1024×1024 tensor. There is no
+pre-backbone 224-pixel bottleneck. Each supported architecture then performs its
+native hierarchical striding/pooling, retaining multi-scale internal features
+without pretending that every layer operates at full spatial resolution.
+
+The default high-resolution profile uses:
+
+- DenseNet-121 with ImageNet initialization and 0.2 classifier dropout;
+- asymmetric multi-label loss for the strongly imbalanced labels;
+- conservative rotation, translation, scale, brightness, and contrast
+  augmentation, with horizontal flips prohibited;
+- separate backbone/head learning rates, AdamW, gradient accumulation, learning
+  rate reduction, and early stopping;
+- validation macro AUPRC for checkpoint selection; and
+- mixed precision on Apple MPS locally or CUDA on the RunPod profile.
+
+DenseNet-121 is the default experiment, not a hard-coded system limit. The same
+training, checkpoint, finalization, and inference contracts support
+ConvNeXt-Tiny, Swin V2-T, and EfficientNet V2-S.
+
+## Evaluation contract
+
+The evaluation implementation can generate:
+
+- per-label AUROC, AUPRC, precision/PPV, sensitivity, specificity, NPV, F1,
+  accuracy, balanced accuracy, MCC, Youden J, Brier score, and log loss;
+- macro, micro, sample-level, exact-match, Hamming, and ranking aggregates;
+- reliability bins, expected and maximum calibration error;
+- descriptive sensitivity at 90% or greater specificity without replacing the
+  validation-frozen operational threshold;
+- nonparametric patient-cluster bootstrap confidence intervals;
+- age, recorded sex, and AP/PA acquisition subgroup reports with support gates;
+- invalid-age quarantine and cross-split patient-leakage checks; and
+- content-addressed Markdown/JSON reports plus no-download CheXpert and VinDr
+  preparation adapters.
+
+Accuracy is included but must not be used alone because mostly-negative
+multilabel data can look accurate while positive-case precision and sensitivity
+remain poor. Undefined class-conditional rates remain `null`.
+
+Validation and held-out metric files give `loss` one stable meaning:
+`mean_binary_cross_entropy`, computed identically from probabilities on both
+splits. The separately named `optimization_loss` records the configured
+training objective (for example, asymmetric loss), so unlike objectives are
+never compared under one unlabeled number.
+
+Finalization is fail-closed: the supplied configuration must exactly match the
+run copy, and its configuration, training, manifest, model, and preprocessing
+hashes must agree with the selected checkpoint before the test split is read.
+The resulting bundle binds the exact serialized model SHA-256 and every
+test-prediction artifact file into its top-level integrity manifest.
+
+The adapters do not download, license, or validate external datasets. Preparing
+an adapter artifact is not external validation; inference and a prespecified
+evaluation still have to be completed on locally authorized data.
+
+## Localization contract
+
+Two visually similar but scientifically distinct localization paths exist:
+
+1. DenseNet class-activation candidates are weakly supervised, coarse, and
+   explicitly marked `unvalidated_candidate`.
+2. RetinaNet is a supervised detector trained only against supplied NIH boxes.
+
+The verified localization manifest contains 984 boxes across 880 images and 726
+patients. It reuses the classification patient split: 615 training, 147
+validation, and 118 test images. The source label `Infiltrate` maps to
+`Infiltration`; supervision is limited to Atelectasis, Cardiomegaly, Effusion,
+Infiltration, Mass, Nodule, Pneumonia, and Pneumothorax. No pseudo-boxes are
+created for the other six classifier labels, and a missing box is not treated as
+proof of absence.
+
+RetinaNet keeps its input transform fixed at 1024 pixels and uses a ResNet50
+feature pyramid. Checkpoint selection uses validation macro AP across IoU
+0.50–0.95. The evaluator reports class-matched AP, IoU, IoBB, and FROC. It is an
+AP-compatible native evaluator, not the official COCO evaluator, and FROC on the
+selected box-annotated cohort is not a population false-positive estimate.
+
+The guided demo always preserves the source image. CAM overlays are separate
+derived files. Supplying an explicit detector checkpoint creates another
+distinct red RetinaNet overlay plus provenance JSON and a SHA-256 sidecar under
+`artifacts/local_demo/supervised_localization/`. Detector artifacts are not
+written into workflow database records.
+
+No trained detector performance is claimed yet. The completed 1024 MPS
+forward/backward and inference smoke checks establish runtime compatibility,
+not localization accuracy.
+
+## Local language-model planes
+
 Ollama runs on `http://127.0.0.1:11434` by default. Non-loopback endpoints are
-rejected so synthetic case context cannot be redirected to another host through
-configuration. Select an installed model explicitly:
+rejected. Select an installed model explicitly:
 
 ```bash
 ollama list
 OLLAMA_MODEL='<installed-model>' python scripts/cxr_cli.py llm-status
 ```
 
-The classifier remains PyTorch-native. `device: auto` selects CUDA, Apple MPS,
-or CPU in that order. On Apple Silicon, MPS uses the Metal backend without
-requiring checkpoint conversion or a second model implementation.
+Persisted drafts are schema validated and carry a deterministic, application-
+built claim ledger linking patient-specific statements to the exact synthetic
+record fields. A separate opt-in professional chat copies that evidence into an
+in-memory, tool-free Ollama session. Its prose is intentionally free-form, but
+it has no database, approval, patient-message, web, shell, or contact capability.
+History is discarded by default.
 
-Benchmark the current verified backend end to end:
+## Remaining evidence and deployment gates
 
-```bash
-python scripts/benchmark_local_inference.py \
-  --image data/raw/images/example.png \
-  --device mps \
-  --output artifacts/benchmarks/mps.json
-```
-
-The report includes decode, preprocessing, classification, and CAM localization
-latency, throughput, active backend, and non-identifying runtime versions. It
-never records hostnames, usernames, serial numbers, or hardware UUIDs.
-
-## Evaluation contract
-
-Validation and frozen-threshold test reports now include:
-
-- AUROC, AUPRC, precision/PPV, recall/sensitivity, specificity, NPV, and F1
-- accuracy, balanced accuracy, MCC, Youden's J, prevalence, and predicted rate
-- true/false positive and true/false negative counts
-- Brier score, binary log loss, and ten-bin expected calibration error
-- macro and micro aggregates
-- exact-match and Hamming accuracy/loss
-- sample-averaged precision, recall, F1, and Jaccard
-- label cardinality, ranking average precision, and ranking loss
-
-Accuracy is reported but must not be used alone because the labels are highly
-imbalanced. Undefined class-conditional rates remain `null` instead of being
-invented.
-
-## Localization contract
-
-The existing DenseNet can produce coarse class-activation maps because its final
-linear classifier operates on globally pooled convolutional features. For each
-threshold-positive label, the system may return a rectangular candidate around
-high activation.
-
-Every candidate is explicitly marked:
-
-```text
-method=weakly_supervised_cam
-validation_status=unvalidated_candidate
-coordinate_space=original_image_pixels
-```
-
-These candidates are not lesion detections, segmentations, or explanations of
-model correctness. Before reporting localization performance, evaluate only
-against the NIH bounding-box subset using label-matched IoU and IoBB at
-predeclared thresholds. Do not tune on the final localization test subset.
-
-The guided demo retains the original X-ray and, when candidates exist, creates
-a separate ignored PNG containing red boxes, labels, probabilities, and an
-unvalidated-CAM warning. Derived overlays are stored under
-`artifacts/local_demo/overlays/` and are never written over source images.
-
-## Required next gates
-
-1. Import and validate the NIH bounding-box annotations with an independent
-   localization split.
-2. Render persisted localization candidates as optional derived overlays.
-3. Report per-label IoU/IoBB success rates and confidence intervals.
-4. Extend CPU/MPS benchmarks with peak memory and sustained-load measurements.
-5. Add image-quality, view-position, out-of-distribution, and abstention gates.
-6. Validate on an external dataset and conduct subgroup/error analysis.
-7. Add authentication, authorization, encryption, audit, retention, and formal
-   clinical/regulatory risk management before any real-data deployment.
+1. Complete and freeze the high-resolution classifier and detector experiments.
+2. Evaluate each selected model once on the locked internal test data, with
+   calibration and patient-cluster confidence intervals.
+3. Add localization confidence intervals, an official COCO cross-check, and a
+   population-like normal-image false-positive cohort.
+4. Run independent external classification and localization validation on
+   appropriately licensed data without tuning to those test sets.
+5. Add image-quality, out-of-distribution, abstention, DICOM, and laterality
+   controls.
+6. Conduct prospective human-factors and workflow evaluation.
+7. Add authentication, authorization, encryption, audit, retention, monitoring,
+   and formal clinical/regulatory risk management before any real-data use.

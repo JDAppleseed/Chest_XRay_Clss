@@ -1,4 +1,4 @@
-"""Configuration loading for the local Milestone 6 demonstration."""
+"""Configuration loading for the local synthetic demonstration."""
 
 from __future__ import annotations
 

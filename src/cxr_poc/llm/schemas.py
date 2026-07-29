@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RECORD_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
@@ -19,6 +19,16 @@ class WorkflowState(StrEnum):
     CLINICIAN_REVIEWED = "CLINICIAN_REVIEWED"
     CLINICIAN_SUMMARY_APPROVED = "CLINICIAN_SUMMARY_APPROVED"
     PATIENT_MESSAGE_CREATED = "PATIENT_MESSAGE_CREATED"
+
+
+class EvidenceClass(StrEnum):
+    """Provenance class for one bounded, persisted claim."""
+
+    RECORD_EVIDENCE = "record_evidence"
+    MODEL_OUTPUT = "model_output"
+    CLINICIAN_REVIEW = "clinician_review"
+    GENERAL_INFORMATION = "general_information"
+    MISSING_OR_UNKNOWN = "missing_or_unknown"
 
 
 def _validate_text(value: str, field_name: str) -> str:
@@ -104,6 +114,64 @@ class ClinicianReviewContext(BaseModel):
     clinician_notes: str
 
 
+class GroundedClaim(BaseModel):
+    """One atomized claim with an explicit evidence class and source linkage.
+
+    These claims are built deterministically from validated records in application
+    code. They are not accepted from model-authored prose as evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    claim_id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{2,95}$")
+    text: str = Field(min_length=1, max_length=2000)
+    evidence_class: EvidenceClass
+    source_record_identifiers: tuple[str, ...] = Field(max_length=4)
+    source_fields: tuple[str, ...] = Field(max_length=12)
+    patient_specific: bool
+
+    @field_validator("text")
+    @classmethod
+    def _safe_text(cls, value: str) -> str:
+        return _validate_text(value, "grounded_claim.text")
+
+    @field_validator("source_record_identifiers")
+    @classmethod
+    def _valid_source_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("Grounded-claim source identifiers cannot contain duplicates.")
+        for record_id in value:
+            if re.fullmatch(RECORD_ID_PATTERN, record_id) is None:
+                raise ValueError("Grounded claim contains an invalid source record ID.")
+        return value
+
+    @field_validator("source_fields")
+    @classmethod
+    def _valid_source_fields(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("Grounded-claim source fields cannot contain duplicates.")
+        for field_name in value:
+            if re.fullmatch(r"^[a-z][a-z0-9_.\[\]-]{1,95}$", field_name) is None:
+                raise ValueError("Grounded claim contains an invalid source field.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_provenance_contract(self) -> GroundedClaim:
+        if self.evidence_class is EvidenceClass.GENERAL_INFORMATION:
+            if self.source_record_identifiers or self.source_fields:
+                raise ValueError(
+                    "General information must not be represented as record-sourced evidence."
+                )
+            if self.patient_specific:
+                raise ValueError("General information cannot be marked patient-specific.")
+            return self
+        if not self.source_record_identifiers or not self.source_fields:
+            raise ValueError("Case-specific claims require record IDs and source fields.")
+        if not self.patient_specific:
+            raise ValueError("Record-linked case claims must be marked patient-specific.")
+        return self
+
+
 class ClinicalDraft(BaseModel):
     """Structured output for a synthetic, explicitly nonclinical simulation."""
 
@@ -119,6 +187,10 @@ class ClinicalDraft(BaseModel):
     patient_friendly_explanation: str = Field(min_length=1, max_length=2000)
     limitations: tuple[str, ...] = Field(min_length=1)
     source_record_identifiers: tuple[str, ...] = Field(min_length=4)
+    grounded_claims: tuple[GroundedClaim, ...] = Field(
+        default_factory=tuple,
+        max_length=64,
+    )
     requires_clinician_review: Literal[True]
 
     @field_validator(
@@ -152,6 +224,14 @@ class ClinicalDraft(BaseModel):
         for record_id in value:
             if re.fullmatch(RECORD_ID_PATTERN, record_id) is None:
                 raise ValueError("source_record_identifiers contains an invalid ID.")
+        return value
+
+    @field_validator("grounded_claims")
+    @classmethod
+    def _unique_claim_ids(cls, value: tuple[GroundedClaim, ...]) -> tuple[GroundedClaim, ...]:
+        claim_ids = tuple(claim.claim_id for claim in value)
+        if len(set(claim_ids)) != len(claim_ids):
+            raise ValueError("grounded_claims cannot contain duplicate claim IDs.")
         return value
 
 
@@ -253,3 +333,130 @@ class ToolExecution(BaseModel):
     arguments: dict[str, str]
     result_status: Literal["success", "error"]
     executed_at_utc: datetime
+
+
+def build_grounded_claims(
+    *,
+    case: CaseContext,
+    predictions: ModelPredictionContext,
+    review: ClinicianReviewContext,
+) -> tuple[GroundedClaim, ...]:
+    """Build the canonical persisted evidence ledger without model authorship."""
+
+    patient_and_study = (case.patient_record_id, case.study_id)
+    threshold_positive = tuple(
+        finding.label for finding in predictions.findings if finding.threshold_positive
+    )
+    reviewed = review.reviewed_findings
+    claims: list[GroundedClaim] = [
+        GroundedClaim(
+            claim_id="record.synthetic_demographics",
+            text=(f"The synthetic record lists age {case.age_years} years and sex {case.sex}."),
+            evidence_class=EvidenceClass.RECORD_EVIDENCE,
+            source_record_identifiers=patient_and_study,
+            source_fields=("patient.age_years", "patient.sex"),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="record.synthetic_history",
+            text=(
+                "The synthetic record lists history: "
+                + (", ".join(case.history) if case.history else "none recorded")
+                + "."
+            ),
+            evidence_class=EvidenceClass.RECORD_EVIDENCE,
+            source_record_identifiers=patient_and_study,
+            source_fields=("patient.history",),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="record.synthetic_symptoms",
+            text=(
+                "The synthetic record lists symptoms: "
+                + (", ".join(case.symptoms) if case.symptoms else "none recorded")
+                + "."
+            ),
+            evidence_class=EvidenceClass.RECORD_EVIDENCE,
+            source_record_identifiers=patient_and_study,
+            source_fields=("patient.symptoms",),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="record.image_provenance",
+            text=(
+                f"The associated synthetic-demo image is {case.image_filename}, "
+                f"view {case.view_position}, from {case.source_dataset}."
+            ),
+            evidence_class=EvidenceClass.RECORD_EVIDENCE,
+            source_record_identifiers=(case.study_id,),
+            source_fields=(
+                "study.image_filename",
+                "study.view_position",
+                "study.source_dataset",
+            ),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="model.threshold_positive_outputs",
+            text=(
+                "The classifier produced these threshold-positive, unconfirmed outputs: "
+                + (", ".join(threshold_positive) if threshold_positive else "none")
+                + "."
+            ),
+            evidence_class=EvidenceClass.MODEL_OUTPUT,
+            source_record_identifiers=(predictions.prediction_id,),
+            source_fields=(
+                "prediction.findings[].label",
+                "prediction.findings[].threshold_positive",
+            ),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="clinician.reviewed_findings",
+            text=(
+                "The simulated clinician review retained these potential findings: "
+                + (", ".join(reviewed) if reviewed else "none")
+                + "."
+            ),
+            evidence_class=EvidenceClass.CLINICIAN_REVIEW,
+            source_record_identifiers=(review.review_id,),
+            source_fields=("review.decision", "review.reviewed_findings"),
+            patient_specific=True,
+        ),
+        GroundedClaim(
+            claim_id="clinician.manual_severity",
+            text=(
+                "The simulated clinician manually assigned severity: "
+                f"{review.clinician_assigned_severity}."
+            ),
+            evidence_class=EvidenceClass.CLINICIAN_REVIEW,
+            source_record_identifiers=(review.review_id,),
+            source_fields=("review.clinician_assigned_severity", "review.severity_source"),
+            patient_specific=True,
+        ),
+    ]
+    claims.extend(
+        GroundedClaim(
+            claim_id=f"unknown.missing_information.{index}",
+            text=item,
+            evidence_class=EvidenceClass.MISSING_OR_UNKNOWN,
+            source_record_identifiers=patient_and_study,
+            source_fields=(f"case.missing_information[{index - 1}]",),
+            patient_specific=True,
+        )
+        for index, item in enumerate(case.missing_information, start=1)
+    )
+    claims.append(
+        GroundedClaim(
+            claim_id="general.system_limitation",
+            text=(
+                "This educational research system does not establish a diagnosis or replace "
+                "professional interpretation."
+            ),
+            evidence_class=EvidenceClass.GENERAL_INFORMATION,
+            source_record_identifiers=(),
+            source_fields=(),
+            patient_specific=False,
+        )
+    )
+    return tuple(claims)

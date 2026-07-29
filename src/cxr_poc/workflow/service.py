@@ -26,6 +26,7 @@ from cxr_poc.llm.schemas import (
     PatientMessageDraft,
     ToolExecution,
     WorkflowState,
+    build_grounded_claims,
 )
 
 
@@ -146,6 +147,22 @@ class WorkflowService:
         tool_executions: tuple[ToolExecution, ...],
     ) -> ClinicalDraftRecord:
         """Persist a validated draft and sanitized logs in one transaction."""
+
+        case_context = self.get_case_context(draft.study_id)
+        prediction_context = self.get_model_predictions(draft.study_id)
+        review_context = self.get_clinician_review(draft.study_id)
+        if prediction_context.prediction_id != prediction_id:
+            raise WorkflowError("Draft prediction is not the latest validated prediction.")
+        if review_context.review_id != clinician_review_id:
+            raise WorkflowError("Draft review is not the latest validated clinician review.")
+        if draft.grounded_claims != build_grounded_claims(
+            case=case_context,
+            predictions=prediction_context,
+            review=review_context,
+        ):
+            raise WorkflowError(
+                "Draft grounded-claim ledger does not match validated source records."
+            )
 
         with self.database.session() as session, session.begin():
             study = session.scalar(

@@ -23,6 +23,7 @@ from cxr_poc.llm.providers import (
     OpenRouterConnection,
     ProviderResponseError,
 )
+from cxr_poc.llm.research_chat import PROFESSIONAL_OPERATOR_ASSERTION
 from cxr_poc.llm.schemas import WorkflowState
 from cxr_poc.model.inference import FindingPrediction, InferenceResult
 from cxr_poc.model.localization import BoundingBoxCandidate
@@ -251,6 +252,53 @@ def test_consolidated_cli_runs_complete_approval_gated_workflow(
     assert service.get_study_workflow(study_id).workflow_state is (
         WorkflowState.PATIENT_MESSAGE_CREATED
     )
+
+
+def test_professional_chat_cli_cannot_change_workflow_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, service, study_id = _configured_predicted_study(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    snapshot = service.get_study_workflow(study_id)
+    service.record_review(
+        study_id=study_id,
+        reviewer_id="SIM-CLINICIAN-RESEARCH",
+        decision="accept",
+        reviewed_findings=snapshot.prediction.threshold_positive_labels,
+        severity="not_assessed",
+        notes="Synthetic professional research test.",
+    )
+    service.generate_draft(study_id)
+    before = service.get_study_workflow(study_id)
+    before_events = tuple((event.event_type, event.record_id) for event in before.events)
+    responses = iter(("What is recorded and what remains unknown?", "done"))
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(responses))
+
+    assert (
+        main(
+            (
+                "--config",
+                str(config_path),
+                "professional-chat",
+                "--study-id",
+                study_id,
+                "--operator-assertion",
+                PROFESSIONAL_OPERATOR_ASSERTION,
+            )
+        )
+        == 0
+    )
+
+    after = service.get_study_workflow(study_id)
+    assert tuple((event.event_type, event.record_id) for event in after.events) == before_events
+    assert after.approval is None
+    assert after.message is None
+    output = capsys.readouterr().out
+    assert "workflow_records_written" in output
+    assert '"workflow_records_written": 0' in output
+    assert "Ephemeral transcript discarded" in output
 
 
 def test_llm_status_prompts_for_key_and_confirms_real_openrouter_connection(
@@ -486,6 +534,7 @@ def test_guided_demo_presents_image_and_completes_human_approved_message(
                 patient_key,
                 "--device",
                 "cpu",
+                "--professional-research-chat",
             )
         )
         == 0
@@ -506,7 +555,9 @@ def test_guided_demo_presents_image_and_completes_human_approved_message(
     assert "persisted synthetic patient context, immutable classifier record" in output
     assert "Structured LLM clinician decision-support draft" in output
     assert "LLM decision trace (high-level; not hidden chain-of-thought)" in output
-    assert "Clinician–LLM synthetic case discussion" in output
+    assert "PROFESSIONAL RESEARCH CHAT" in output
+    assert "Operator assertion accepted" in output
+    assert "Ephemeral transcript discarded" in output
     assert "Possible care pathways for discussion" in output
     assert "Final approved patient-friendly message" in output
     assert "Human-edited educational summary." in output

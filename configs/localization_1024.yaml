@@ -1,0 +1,53 @@
+project:
+  name: chest-xray-cds-poc
+  profile: supervised-localization-local
+  educational_only: true
+  seed: 20260729
+
+paths:
+  bbox_csv: data/raw/nih_chestxray14_full/BBox_List_2017.csv
+  metadata_csv: data/raw/nih_chestxray14_full/Data_Entry_2017.csv
+  images_dir: data/raw/nih_chestxray14_full
+  classification_manifest: data/full_manifests/split_manifest_v1.csv
+  localization_manifests_dir: data/localization_manifests
+  localization_artifacts_dir: artifacts/localization
+
+localization:
+  manifest_version: 1
+  expected_image_width: 1024
+  expected_image_height: 1024
+  source_label_aliases:
+    Infiltrate: Infiltration
+  labels:
+    - Atelectasis
+    - Cardiomegaly
+    - Effusion
+    - Infiltration
+    - Mass
+    - Nodule
+    - Pneumonia
+    - Pneumothorax
+
+detector:
+  version: retinanet-r50-fpn-1024-nihbbox-v1
+  architecture: retinanet_resnet50_fpn
+  image_size: 1024
+  imagenet_pretrained_backbone: true
+  trainable_backbone_layers: 3
+
+training:
+  epochs: 20
+  batch_size: 1
+  num_workers: 0
+  device: mps
+  optimizer: adamw
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  gradient_clip_norm: 5.0
+  mixed_precision_on_cuda: false
+  horizontal_flip: false
+  model_selection_metric: macro_map_50_95
+  evaluation_score_floor: 0.001
+  early_stopping_patience: 4
+  max_train_batches: null
+  max_validation_batches: null

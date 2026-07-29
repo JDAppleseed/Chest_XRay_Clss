@@ -13,6 +13,7 @@ from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from cxr_poc import SAFETY_NOTICE
+from cxr_poc.llm.research_chat import ProfessionalResearchContext
 from cxr_poc.llm.schemas import (
     ApprovedSummaryContext,
     CaseContext,
@@ -20,6 +21,7 @@ from cxr_poc.llm.schemas import (
     ClinicianReviewContext,
     ModelPredictionContext,
     PatientMessageDraft,
+    build_grounded_claims,
 )
 from cxr_poc.llm.settings import LLMSettings
 from cxr_poc.llm.tools import ToolRegistry
@@ -160,7 +162,6 @@ class DeterministicMockProvider:
         predictions: ModelPredictionContext,
         review: ClinicianReviewContext,
     ) -> ClinicalDraft:
-        del predictions
         findings = review.reviewed_findings
         if findings:
             explanation = (
@@ -207,6 +208,11 @@ class DeterministicMockProvider:
                 review.prediction_id,
                 review.review_id,
             ),
+            grounded_claims=build_grounded_claims(
+                case=case,
+                predictions=predictions,
+                review=review,
+            ),
             requires_clinician_review=True,
         )
 
@@ -245,6 +251,29 @@ class DeterministicMockProvider:
             "appropriate follow-up testing, and comparing observation, outpatient follow-up, "
             "or escalation options. Treatment choices would depend on a real assessment and "
             "are presented here only to simulate clinician–LLM collaboration. Not for clinical use."
+        )
+
+    def generate_professional_research_response(
+        self,
+        *,
+        context: ProfessionalResearchContext,
+        question: str,
+        history: Sequence[dict[str, str]],
+    ) -> str:
+        """Provide deterministic free-form text for offline research-chat tests."""
+
+        del history
+        classes = ", ".join(
+            sorted({claim.evidence_class.value for claim in context.grounded_claims})
+        )
+        return (
+            f"Professional synthetic-research response to “{question}”. The available "
+            f"claim classes are {classes}. Recorded evidence, unconfirmed model output, "
+            "simulated-clinician review, general information, and missing or unknown "
+            "information must remain distinct. Possible care pathways for discussion may "
+            "be presented as general options without turning them into case facts. No "
+            "workflow record was changed. "
+            "Not for clinical use."
         )
 
 
@@ -411,6 +440,11 @@ class OllamaProvider:
                 predictions.prediction_id,
                 review.review_id,
             ),
+            grounded_claims=build_grounded_claims(
+                case=case,
+                predictions=predictions,
+                review=review,
+            ),
             requires_clinician_review=True,
         )
 
@@ -486,6 +520,72 @@ class OllamaProvider:
         )
         content = self._message_content(payload)
         self._emit_progress("Local clinician-chat response received.")
+        return content
+
+    def generate_professional_research_response(
+        self,
+        *,
+        context: ProfessionalResearchContext,
+        question: str,
+        history: Sequence[dict[str, str]],
+    ) -> str:
+        """Run unconstrained-format, tool-free professional discussion locally."""
+
+        normalized_question = question.strip()
+        if not normalized_question:
+            raise ProviderResponseError("The professional research question cannot be empty.")
+        messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a local professional research collaborator discussing a "
+                    "synthetic chest X-ray case with an operator who explicitly asserted "
+                    "professional research use. Respond in natural, free-form language rather "
+                    "than JSON; choose the organization and level of detail that best answers "
+                    "the professional's question. You may candidly discuss interpretations, "
+                    "differentials, tests, treatments, medications, monitoring, escalation, "
+                    "alternatives, uncertainty, and limitations. Preserve the provenance "
+                    "boundary in every patient-specific assertion: distinguish recorded "
+                    "evidence, unconfirmed model output, simulated-clinician review, general "
+                    "information or options, and missing or unknown information. Do not turn "
+                    "general information into a case fact, do not invent absent facts, and "
+                    "correct false premises. This chat has no tools and cannot write records, "
+                    "approve content, create a patient message, or contact anyone. Synthetic "
+                    "research only; not for clinical use."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Validated, application-built grounded-claim ledger:\n"
+                    + json.dumps(
+                        [claim.model_dump(mode="json") for claim in context.grounded_claims]
+                    )
+                    + "\n\nUnverified advisory draft (use as discussion context, never as "
+                    "record evidence):\n"
+                    f"{context.advisory_draft.model_dump_json()}"
+                ),
+            },
+        ]
+        for item in history[-24:]:
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": normalized_question})
+        self._emit_progress("Sending tool-free professional research chat to local Ollama.")
+        payload = self._transport(
+            "POST",
+            "/api/chat",
+            {
+                "model": self.model_name,
+                "messages": messages,
+                "stream": False,
+                "options": {"temperature": 0.2},
+            },
+        )
+        content = self._message_content(payload)
+        self._emit_progress("Local professional research-chat response received.")
         return content
 
     def _structured_chat(
@@ -851,10 +951,20 @@ class OpenRouterProvider:
             }
         )
         self._emit_progress("Requesting structured clinician draft.")
-        return self._generate_structured_output(
+        generated = self._generate_structured_output(
             messages=messages,
             response_model=ClinicalDraft,
             response_name="clinical_draft",
+        )
+        return ClinicalDraft.model_validate(
+            {
+                **generated.model_dump(mode="python"),
+                "grounded_claims": build_grounded_claims(
+                    case=case,
+                    predictions=predictions,
+                    review=review,
+                ),
+            }
         )
 
     def generate_patient_message(
