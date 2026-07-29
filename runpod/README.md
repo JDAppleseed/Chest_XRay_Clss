@@ -174,8 +174,10 @@ bash runpod/bootstrap.sh
 The bootstrap uses a persistent virtual environment with the base image's CUDA
 PyTorch packages, installs the exact non-PyTorch lock, verifies every locked
 distribution and version independently of unrelated base-image packages, and
-saves `artifacts/runpod/environment-preflight.json`. It fails if `tmux`, Git,
-CUDA, or the expected runtime is unavailable.
+saves `artifacts/runpod/environment-preflight.json`. It fails if Git, CUDA, or
+the expected runtime is unavailable. `tmux` is intentionally not required:
+every paid phase remains attached to the foreground process supervised by the
+budget guard.
 
 ## Download and validate the full dataset
 

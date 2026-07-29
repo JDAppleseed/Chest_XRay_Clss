@@ -14,7 +14,7 @@ if [[ ! -d "${cxr_project_dir}" ]]; then
   echo "Project directory is missing: ${cxr_project_dir}" >&2
   exit 2
 fi
-for cxr_command in python tmux nvidia-smi git; do
+for cxr_command in python nvidia-smi git; do
   if ! command -v "${cxr_command}" >/dev/null 2>&1; then
     echo "Pinned container is missing required command: ${cxr_command}" >&2
     exit 2
