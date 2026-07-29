@@ -44,7 +44,8 @@ from model confidence.
 ## Requirements
 
 - Python 3.11
-- A local model bundle at `artifacts/model_bundle/`
+- A local model bundle at `artifacts/model_bundle/`, or the completed
+  high-resolution bundle at `artifacts/model_bundle_1024/`
 - A local ChestX-ray14 demo manifest and images under `data/`
 
 The model bundle, detector checkpoint, radiographs, generated databases,
@@ -95,6 +96,28 @@ the API key through a hidden prompt and keeps it only in process memory.
 On Apple Silicon, `device: auto` selects PyTorch MPS for Metal-accelerated
 inference. The high-resolution local profiles use MPS directly, so no MLX model
 conversion or duplicate checkpoint format is required.
+
+After placing a finalized 1024-pixel bundle at
+`artifacts/model_bundle_1024/`, run the high-resolution local workflow without
+replacing the older baseline:
+
+```bash
+LLM_PROVIDER=mock python scripts/cxr_cli.py \
+  --config configs/local_demo_1024.yaml \
+  demo \
+  --patient-key SYN-000004 \
+  --device mps \
+  --no-open-image
+```
+
+To add the separately trained supervised red-box view, append:
+
+```bash
+--detector-checkpoint \
+  artifacts/localization/retinanet-r50-fpn-1024-nihbbox-v1/best_detector.pt \
+--detector-device mps \
+--detector-score-threshold 0.25
+```
 
 ## Research tracks
 

@@ -1,0 +1,24 @@
+project:
+  name: chest-xray-cds-poc
+  profile: local_demo_1024
+  educational_only: true
+
+paths:
+  bundle_dir: artifacts/model_bundle_1024
+  database_path: artifacts/local_demo_1024/cxr_poc.sqlite3
+
+synthetic:
+  seed: 20260723
+  patient_count: 12
+
+inference:
+  device: auto
+
+demo_images:
+  manifest_path: data/manifests/split_manifest_v1.csv
+  image_dir: data/raw/images
+  source_dataset: NIH ChestX-ray14 local smoke subset
+  subject_image_overrides:
+    SYN-000004: 00017823_000.png
+  terminal_preview_width: 56
+  terminal_truecolor: false

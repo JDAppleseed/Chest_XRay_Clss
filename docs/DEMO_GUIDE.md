@@ -108,6 +108,27 @@ Without `--detector-checkpoint`, the detector is not loaded. A checkpoint
 existing is not evidence of useful accuracy; review its frozen validation and
 locked-test reports before interpreting its boxes.
 
+To run the completed high-resolution bundle without replacing a working
+224-pixel baseline, place it at `artifacts/model_bundle_1024/` and select the
+dedicated configuration:
+
+```bash
+LLM_PROVIDER=mock python scripts/cxr_cli.py \
+  --config configs/local_demo_1024.yaml \
+  demo \
+  --patient-key SYN-000004 \
+  --device mps \
+  --detector-checkpoint \
+    artifacts/localization/retinanet-r50-fpn-1024-nihbbox-v1/best_detector.pt \
+  --detector-device mps \
+  --detector-score-threshold 0.25 \
+  --no-open-image
+```
+
+Replace `LLM_PROVIDER=mock` with an installed loopback-only Ollama model for the
+professional local language workflow. The classifier and detector remain
+separate: omitting the detector arguments still runs the 1024 classifier.
+
 For the configured multi-label positive demonstration, select subject `4`
 (`SYN-000004`). Its configuration-owned override selects
 `00017823_000.png`; reference dataset labels remain withheld from the
