@@ -166,6 +166,9 @@ or run.
 
 - A checkpoint existing does not establish useful localization accuracy.
 - Validation and locked-test reports must be generated before quoting accuracy.
+- The first frozen internal run reached locked-test macro AP50 0.106 and
+  mAP50–95 0.043; see [EVALUATION.md](EVALUATION.md). This is a weak research
+  baseline, not clinical localization performance.
 - The NIH boxes cover a small, selected subset and only eight findings.
 - CAM boxes remain explicitly weakly supervised and must never be presented as
   RetinaNet detections.

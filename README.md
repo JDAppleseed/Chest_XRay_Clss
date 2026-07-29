@@ -115,9 +115,13 @@ python scripts/train_bbox_detector.py \
 
 Training code, evaluation code, and a runnable configuration do not imply that a
 new model is accurate. Report results only from a completed, checksummed
-validation/test artifact. The public repository currently documents the older
-224-pixel DenseNet baseline separately from the unreported 1024-pixel research
-runs.
+validation/test artifact. A completed frozen internal run now documents the
+1024-pixel DenseNet classifier and supervised RetinaNet detector alongside the
+older 224-pixel baseline in [docs/EVALUATION.md](docs/EVALUATION.md). The
+high-resolution classifier reached test macro AUPRC 0.249, macro AUROC 0.838,
+and macro F1 0.309; the detector reached test macro AP50 0.106 and
+mAP50–95 0.043 on the small selected NIH box subset. These are research
+measurements, not clinical or external validation.
 
 ## Verify the project
 

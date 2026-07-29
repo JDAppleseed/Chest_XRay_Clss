@@ -20,9 +20,10 @@ clinical, regulatory, security, or operational validation.
   lateral views, image-quality assessment, device annotations, and laterality
   handling are absent.
 - The evaluation suite can report calibration, patient-cluster confidence
-  intervals, and exploratory age/recorded-sex/AP–PA subgroups. No new frozen
-  report has yet established those results for the 1024-pixel models, and the
-  available demographic fields do not support broad fairness conclusions.
+  intervals, and exploratory age/recorded-sex/AP–PA subgroups. A frozen internal
+  report now establishes those results for the selected 1024-pixel classifier,
+  but the available demographic fields and single-dataset design do not support
+  broad fairness conclusions.
 - NIH contains invalid recorded ages; the evaluation code quarantines ages
   outside 0–120 from age-subgroup analysis without removing those images from
   overall model metrics.
@@ -34,9 +35,9 @@ clinical, regulatory, security, or operational validation.
 - The optional CAM path returns coarse, unvalidated activation-derived
   bounding-box candidates. These are not verified lesion detections or faithful
   explanations of why a score was produced.
-- A separate supervised RetinaNet implementation exists, but no trained,
-  frozen detector result has yet established localization performance. Runtime
-  smoke tests do not establish accuracy.
+- A separate supervised RetinaNet now has a frozen internal result, but its
+  locked-test macro AP50 is only 0.106 and mAP50–95 is 0.043. It establishes a
+  functional research baseline, not useful clinical localization.
 - The NIH localization subset is small and selected: 984 boxes across 880 images
   for eight findings. Missing annotations are not negative labels. There are no
   localization confidence intervals, external localization results, or
@@ -45,13 +46,16 @@ clinical, regulatory, security, or operational validation.
   split. The high-resolution track still freezes validation-derived thresholds;
   none are clinical cutoffs.
 - Rare labels have limited support. For example, the test set contains only 15
-  positive Hernia labels, with AUPRC 0.030 and F1 0.038.
-- Performance varies substantially across labels. Macro test AUPRC is 0.225 and
-  macro F1 is 0.288.
-- The current verified baseline bundle resizes to 224×224 and may discard
-  relevant detail. The new classifier and detector experiment paths retain a
-  1024×1024 input before native hierarchical downsampling, but neither is a
-  validated replacement until training and held-out evaluation are complete.
+  positive Hernia labels. Its 1024-pixel AUPRC is 0.127 and F1 is 0.121, so
+  point estimates remain unstable despite improvement over the older run.
+- Performance varies substantially across labels. The 1024-pixel classifier's
+  macro test AUPRC is 0.249 and macro F1 is 0.309; Pneumonia AUPRC is only
+  0.046.
+- The current demo may still use the older verified 224×224 bundle unless the
+  user explicitly installs the new local bundle. The classifier and detector
+  tracks retain a 1024×1024 input before native hierarchical downsampling, but
+  completed internal held-out evaluation does not make either a clinically
+  validated replacement.
 - Uploaded files are decoded as images but are not verified to be chest
   radiographs or to meet acquisition-quality requirements.
 

@@ -32,10 +32,11 @@ Verified classifier bundle
          └─ isolated loopback-Ollama professional research chat
 ```
 
-The shipped local bundle remains the previously evaluated 224-pixel
-DenseNet-121 baseline. The repository now implements the 1024-pixel classifier
-and detector tracks, but those tracks do not become replacements until a
-completed run produces frozen, checksummed validation and held-out results.
+The public repository ships no model files. A completed local research round
+now provides frozen, checksummed validation and held-out results for the
+1024-pixel DenseNet-121 classifier and RetinaNet detector. The guided demo may
+still use the older 224-pixel bundle until the operator explicitly installs the
+new ignored local bundle.
 
 ## High-resolution classifier
 
@@ -54,7 +55,7 @@ The default high-resolution profile uses:
 - separate backbone/head learning rates, AdamW, gradient accumulation, learning
   rate reduction, and early stopping;
 - validation macro AUPRC for checkpoint selection; and
-- mixed precision on Apple MPS locally or CUDA on the RunPod profile.
+- full precision on Apple MPS locally or mixed precision on CUDA.
 
 DenseNet-121 is the default experiment, not a hard-coded system limit. The same
 training, checkpoint, finalization, and inference contracts support
@@ -124,9 +125,11 @@ distinct red RetinaNet overlay plus provenance JSON and a SHA-256 sidecar under
 `artifacts/local_demo/supervised_localization/`. Detector artifacts are not
 written into workflow database records.
 
-No trained detector performance is claimed yet. The completed 1024 MPS
-forward/backward and inference smoke checks establish runtime compatibility,
-not localization accuracy.
+A frozen internal detector result now establishes macro AP50 0.106 and
+mAP50–95 0.043 on 118 selected NIH box-test images. These weak measurements
+establish a supervised research baseline only. The completed 1024 MPS
+forward/backward and inference smoke checks separately establish local runtime
+compatibility, not additional localization accuracy.
 
 ## Local language-model planes
 
@@ -147,15 +150,16 @@ History is discarded by default.
 
 ## Remaining evidence and deployment gates
 
-1. Complete and freeze the high-resolution classifier and detector experiments.
-2. Evaluate each selected model once on the locked internal test data, with
-   calibration and patient-cluster confidence intervals.
-3. Add localization confidence intervals, an official COCO cross-check, and a
+The first frozen high-resolution classifier and detector experiments, locked
+internal test evaluations, classifier calibration, and patient-cluster
+confidence intervals are complete. Remaining gates are:
+
+1. Add localization confidence intervals, an official COCO cross-check, and a
    population-like normal-image false-positive cohort.
-4. Run independent external classification and localization validation on
+2. Run independent external classification and localization validation on
    appropriately licensed data without tuning to those test sets.
-5. Add image-quality, out-of-distribution, abstention, DICOM, and laterality
+3. Add image-quality, out-of-distribution, abstention, DICOM, and laterality
    controls.
-6. Conduct prospective human-factors and workflow evaluation.
-7. Add authentication, authorization, encryption, audit, retention, monitoring,
+4. Conduct prospective human-factors and workflow evaluation.
+5. Add authentication, authorization, encryption, audit, retention, monitoring,
    and formal clinical/regulatory risk management before any real-data use.
